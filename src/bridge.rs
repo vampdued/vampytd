@@ -50,9 +50,7 @@ pub fn run_bridge() -> Result<()> {
 
     if req.action.as_deref() == Some("diagnostics") {
         let deps = Dependencies::check();
-        let download_dir = directories::UserDirs::new()
-            .and_then(|dirs| dirs.download_dir().map(|d| d.join("VampYTD")))
-            .unwrap_or_else(|| std::path::PathBuf::from("Downloads").join("VampYTD"));
+        let download_dir = crate::config::default_download_dir();
 
         let diag = DiagnosticResponse {
             ok: true,

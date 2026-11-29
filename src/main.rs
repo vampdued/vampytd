@@ -9,7 +9,11 @@ mod cookies;
 mod deps;
 mod downloader;
 mod notify;
+mod selection;
 mod tui;
+
+use crate::colorizer::RunOutcome;
+use crate::downloader::{DownloadJob, SeriesReport};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -53,7 +57,7 @@ struct Cli {
     #[arg(long)]
     items: Option<String>,
 
-    /// Explicit format selector string (e.g. 137+140)
+    /// Explicit format selector string (e.g. 137+140, or comma-separated series like 401+ba,313+ba)
     #[arg(short, long)]
     format: Option<String>,
 }
@@ -122,13 +126,19 @@ fn handle_cookies_cli(action: CookieCommands) -> Result<()> {
             let content = std::fs::read_to_string(&path)?;
             let status = cookies::import_and_save(&content, &target)?;
 
-            println!("\x1b[32;1m[✓] Saved Destination:\x1b[0m  {}", status.path.unwrap_or_default());
+            println!(
+                "\x1b[32;1m[✓] Saved Destination:\x1b[0m  {}",
+                status.path.unwrap_or_default()
+            );
             println!(
                 "\x1b[32;1m[✓] Sanitization:\x1b[0m       Kept {} valid cookies (stripped {} ad/trackers)",
                 status.sanitized_cookies,
                 status.total_cookies.saturating_sub(status.sanitized_cookies)
             );
-            println!("\x1b[32;1m[✓] Session Status:\x1b[0m     {}", status.status_label);
+            println!(
+                "\x1b[32;1m[✓] Session Status:\x1b[0m     {}",
+                status.status_label
+            );
             if status.has_login_info && status.has_sid {
                 println!("\x1b[36m[✓] Core Auth:\x1b[0m         LOGIN_INFO (✓), SID (✓)");
             }
@@ -140,7 +150,11 @@ fn handle_cookies_cli(action: CookieCommands) -> Result<()> {
 
             for target in &["youtube", "hotstar"] {
                 let status = cookies::get_cookie_status(target)?;
-                let display_name = if *target == "youtube" { "YouTube" } else { "JioHotstar" };
+                let display_name = if *target == "youtube" {
+                    "YouTube"
+                } else {
+                    "JioHotstar"
+                };
 
                 let badge = if status.valid {
                     "\x1b[32;1m[✓] ACTIVE\x1b[0m"
@@ -187,7 +201,10 @@ fn handle_cookies_cli(action: CookieCommands) -> Result<()> {
                 if deleted {
                     println!("\x1b[32;1m[✓] Cleared {} cookies.\x1b[0m", target);
                 } else {
-                    println!("\x1b[38;2;164;164;176m[-] No cookie file found for {}.\x1b[0m", target);
+                    println!(
+                        "\x1b[38;2;164;164;176m[-] No cookie file found for {}.\x1b[0m",
+                        target
+                    );
                 }
             }
         }
@@ -207,22 +224,150 @@ fn print_download_banner(
     format_str: &str,
     dest_dir: &std::path::Path,
     is_audio: bool,
+    series_step: Option<(usize, usize)>,
 ) {
     let uploader_str = uploader.unwrap_or("YouTube");
-    let container = if is_audio { "Audio (Native/Opus/M4A)" } else { "MKV (Matroska Universal)" };
+    let container = if is_audio {
+        "Audio (Native/Opus/M4A)"
+    } else {
+        "MKV (Matroska Universal)"
+    };
     println!();
     println!("\x1b[38;2;255;10;33;1m================================================================================\x1b[0m");
+    if let Some((step, total)) = series_step {
+        println!(
+            "\x1b[1;37m>> Series:      \x1b[0m\x1b[32;1m[{}/{}]\x1b[0m",
+            step, total
+        );
+    }
     println!("\x1b[1;37m>> Title:       \x1b[0m\x1b[33;1m{}\x1b[0m", title);
     println!("\x1b[1;37m>> Channel:     \x1b[0m\x1b[36m{}\x1b[0m", uploader_str);
-    println!("\x1b[1;37m>> Stream:      \x1b[0m\x1b[38;2;255;10;33;1m{}\x1b[0m", format_str);
-    println!("\x1b[1;37m>> Container:   \x1b[0m\x1b[35;1m{}\x1b[0m", container);
-    println!("\x1b[1;37m>> Destination: \x1b[0m\x1b[38;2;164;164;176m{}\x1b[0m", dest_dir.display());
+    println!(
+        "\x1b[1;37m>> Stream:      \x1b[0m\x1b[38;2;255;10;33;1m{}\x1b[0m",
+        format_str
+    );
+    println!(
+        "\x1b[1;37m>> Container:   \x1b[0m\x1b[35;1m{}\x1b[0m",
+        container
+    );
+    println!(
+        "\x1b[1;37m>> Destination: \x1b[0m\x1b[38;2;164;164;176m{}\x1b[0m",
+        dest_dir.display()
+    );
     println!("\x1b[38;2;255;10;33;1m================================================================================\x1b[0m");
     println!();
 }
 
+fn print_series_summary(report: &SeriesReport) {
+    println!("\x1b[38;2;255;10;33;1m================================================================================\x1b[0m");
+    println!(
+        "\x1b[1;37m>> Series Summary: \x1b[0m\x1b[32;1m{}/{} succeeded\x1b[0m{}",
+        report.succeeded,
+        report.total,
+        if report.failed.is_empty() {
+            String::new()
+        } else {
+            format!(" · \x1b[31;1m{} failed\x1b[0m", report.failed.len())
+        }
+    );
+    for failure in &report.failed {
+        println!(
+            "   \x1b[31m[✗] [{}/{}] {} — {}\x1b[0m",
+            failure.index, report.total, failure.job.format_spec, failure.reason
+        );
+    }
+    println!("\x1b[38;2;255;10;33;1m================================================================================\x1b[0m");
+    println!();
+}
+
+fn run_video_series(
+    url: &str,
+    title: Option<&str>,
+    uploader: Option<&str>,
+    jobs: &[DownloadJob],
+    deps: &deps::Dependencies,
+    config: &config::Config,
+    use_cookies: bool,
+) -> Result<()> {
+    let display_title = title.unwrap_or(url);
+    let notif_target = title
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Saved to {}", config.download_dir.display()));
+
+    let report = downloader::execute_download_series(
+        url,
+        jobs,
+        deps,
+        config,
+        use_cookies,
+        |step, total, job| {
+            let series_step = if total > 1 { Some((step, total)) } else { None };
+            if total > 1 {
+                set_terminal_title(&format!("[{}/{}] {}", step, total, display_title));
+            } else {
+                set_terminal_title(title.unwrap_or("Downloading video..."));
+            }
+            print_download_banner(
+                display_title,
+                uploader,
+                &job.label,
+                &config.download_dir,
+                job.is_audio,
+                series_step,
+            );
+        },
+    );
+
+    if report.interrupted {
+        println!(
+            "\n\x1b[33;1m>> Download interrupted ({}/{} completed).\x1b[0m\n",
+            report.succeeded, report.total
+        );
+        std::process::exit(130);
+    }
+
+    if report.total > 1 {
+        print_series_summary(&report);
+        if report.all_succeeded() {
+            notify::send_notification(
+                "Series download complete",
+                &format!(
+                    "{}/{} versions saved — {}",
+                    report.succeeded, report.total, notif_target
+                ),
+            );
+        } else {
+            notify::send_notification(
+                "Series download finished with errors",
+                &format!(
+                    "{}/{} succeeded, {} failed — {}",
+                    report.succeeded,
+                    report.total,
+                    report.failed.len(),
+                    notif_target
+                ),
+            );
+        }
+    } else if report.all_succeeded() {
+        notify::send_notification("Download complete", &notif_target);
+    }
+
+    if report.has_failures() {
+        anyhow::bail!(
+            "{} of {} download(s) failed.",
+            report.failed.len(),
+            report.total
+        );
+    }
+
+    Ok(())
+}
+
 fn run_cli(cli: Cli) -> Result<()> {
-    println!("\x1b[38;2;255;10;33;1m>> VampYTD v{}\x1b[0m", env!("CARGO_PKG_VERSION"));
+    println!(
+        "\x1b[38;2;255;10;33;1m>> VampYTD v{}\x1b[0m",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let deps = deps::Dependencies::check();
     if !deps.ytdlp {
@@ -268,98 +413,82 @@ fn run_cli(cli: Cli) -> Result<()> {
     };
 
     if is_playlist {
-        if cli.mode == "interactive" {
+        let (title, uploader, fmt, is_audio) = if cli.mode == "interactive" {
             println!("\x1b[36m>> Fetching playlist metadata: {}\x1b[0m", url);
             let meta = downloader::fetch_playlist_metadata(&url, &deps, &config, use_cookies)?;
 
             println!("\x1b[32m>> Launching playlist preset selector...\x1b[0m");
-            let chosen_preset = tui::run_playlist_preset_picker(&meta)?;
-
-            if let Some(preset) = chosen_preset {
-                let title = meta.title.as_deref().unwrap_or("Playlist");
-                set_terminal_title(&format!("Playlist: {}", title));
-                let (fmt, is_audio) = downloader::build_playlist_format(&preset, &cli.codec);
-                print_download_banner(title, meta.uploader.as_deref(), &fmt, &config.download_dir, is_audio);
-                downloader::execute_playlist_download(
-                    &url,
-                    &fmt,
-                    is_audio,
-                    cli.items.as_deref(),
-                    &deps,
-                    &config,
-                    use_cookies,
-                )?;
-                notify::send_notification("Playlist download complete", title);
-            } else {
+            let Some(preset) = tui::run_playlist_preset_picker(&meta)? else {
                 println!("\x1b[33m>> Playlist download cancelled.\x1b[0m");
-            }
+                return Ok(());
+            };
+
+            let title = meta
+                .title
+                .clone()
+                .unwrap_or_else(|| "Playlist".to_string());
+            let (fmt, is_audio) = downloader::build_playlist_format(&preset, &cli.codec);
+            (title, meta.uploader, fmt, is_audio)
         } else {
             let preset = match cli.mode.as_str() {
                 "quick-1080p" => "1080p",
                 "quick-4k" => "2160p",
                 _ => "best",
             };
-            set_terminal_title("Downloading playlist...");
             let (fmt, is_audio) = downloader::build_playlist_format(preset, &cli.codec);
-            print_download_banner(&url, None, &fmt, &config.download_dir, is_audio);
-            downloader::execute_playlist_download(
+            (url.clone(), None, fmt, is_audio)
+        };
+
+        set_terminal_title(&format!("Playlist: {}", title));
+        print_download_banner(
+            &title,
+            uploader.as_deref(),
+            &fmt,
+            &config.download_dir,
+            is_audio,
+            None,
+        );
+        match downloader::execute_playlist_download(
+            &url,
+            &fmt,
+            is_audio,
+            cli.items.as_deref(),
+            &deps,
+            &config,
+            use_cookies,
+        )? {
+            RunOutcome::Completed => {
+                notify::send_notification("Playlist download complete", &title);
+            }
+            RunOutcome::Interrupted => {
+                println!("\n\x1b[33;1m>> Playlist download interrupted.\x1b[0m\n");
+                std::process::exit(130);
+            }
+            RunOutcome::Failed(code) => {
+                anyhow::bail!("yt-dlp playlist download failed (exit status: {:?})", code);
+            }
+        }
+    } else if cli.mode == "interactive" && cli.format.is_none() {
+        println!("\x1b[36m>> Fetching formats for: {}\x1b[0m", url);
+        let meta = downloader::fetch_metadata(&url, &deps, &config, use_cookies)?;
+
+        println!("\x1b[32m>> Launching interactive stream selector...\x1b[0m");
+        if let Some(jobs) = tui::run_format_picker(&meta)? {
+            run_video_series(
                 &url,
-                &fmt,
-                is_audio,
-                cli.items.as_deref(),
+                Some(&meta.title),
+                meta.uploader.as_deref(),
+                &jobs,
                 &deps,
                 &config,
                 use_cookies,
             )?;
-            notify::send_notification(
-                "Playlist download complete",
-                &format!("Saved to {}", config.download_dir.display()),
-            );
+        } else {
+            println!("\x1b[33m>> Selection cancelled.\x1b[0m");
         }
     } else {
-        if cli.mode == "interactive" && cli.format.is_none() {
-            println!("\x1b[36m>> Fetching formats for: {}\x1b[0m", url);
-            let meta = downloader::fetch_metadata(&url, &deps, &config, use_cookies)?;
-
-            println!("\x1b[32m>> Launching interactive stream selector...\x1b[0m");
-            let chosen_format = tui::run_format_picker(&meta)?;
-
-            if let Some(fmt_str) = chosen_format {
-                set_terminal_title(&meta.title);
-                let is_audio = fmt_str == "ba" || fmt_str == "ba/b" || fmt_str.starts_with("ba[");
-                print_download_banner(&meta.title, meta.uploader.as_deref(), &fmt_str, &config.download_dir, is_audio);
-                downloader::execute_download(
-                    &url,
-                    Some(&fmt_str),
-                    &cli.mode,
-                    &cli.codec,
-                    &deps,
-                    &config,
-                    use_cookies,
-                )?;
-                notify::send_notification("Download complete", &meta.title);
-            } else {
-                println!("\x1b[33m>> Selection cancelled.\x1b[0m");
-            }
-        } else {
-            set_terminal_title("Downloading video...");
-            let final_fmt = downloader::build_format_string(&cli.mode, &cli.codec, cli.format.as_deref());
-            let is_audio = final_fmt == "ba" || final_fmt == "ba/b" || final_fmt.starts_with("ba[");
-            print_download_banner(&url, None, &final_fmt, &config.download_dir, is_audio);
-            downloader::execute_download(
-                &url,
-                cli.format.as_deref(),
-                &cli.mode,
-                &cli.codec,
-                &deps,
-                &config,
-                use_cookies,
-            )?;
-            notify::send_notification(
-                "Download complete",
-                &format!("Saved to {}", config.download_dir.display()),
-            );
-        }
+        let jobs = downloader::resolve_cli_jobs(&cli.mode, &cli.codec, cli.format.as_deref());
+        run_video_series(&url, None, None, &jobs, &deps, &config, use_cookies)?;
     }
 
     Ok(())

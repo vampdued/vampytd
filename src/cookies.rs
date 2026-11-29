@@ -68,23 +68,14 @@ const TRACKER_DOMAINS: &[&str] = &[
 
 /// Returns the default cookie file path for a target
 pub fn get_cookie_file_path(target: &str) -> Result<PathBuf> {
-    let folder = if let Some(base_dirs) = directories::BaseDirs::new() {
-        base_dirs.data_local_dir().join("VampYTD")
-    } else {
-        PathBuf::from(".").join(".vampytd")
-    };
+    let folder = crate::config::app_data_dir();
 
     if !folder.exists() {
         fs::create_dir_all(&folder)
             .with_context(|| format!("Failed to create directory: {}", folder.display()))?;
     }
 
-    let file_name = match target.to_lowercase().as_str() {
-        "hotstar" | "jhs" | "jiohotstar" => "cookies-jhs.txt",
-        _ => "cookies-yt.txt",
-    };
-
-    Ok(folder.join(file_name))
+    Ok(crate::config::cookie_file_path_in(&folder, target))
 }
 
 /// Parses a single line from a Netscape HTTP Cookie File

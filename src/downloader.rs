@@ -1,47 +1,105 @@
 use anyhow::{Context, Result};
-
 use serde::{Deserialize, Serialize};
-
 use std::process::{Command, Stdio};
 
+use crate::colorizer::RunOutcome;
 use crate::config::Config;
-
 use crate::deps::Dependencies;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-
 pub struct VideoMeta {
     pub id: String,
-
     pub title: String,
-
     pub uploader: Option<String>,
-
     pub duration: Option<f64>,
-
     pub formats: Option<Vec<Format>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-
 pub struct PlaylistEntry {
     pub id: Option<String>,
-
     pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-
 pub struct PlaylistMeta {
     pub id: Option<String>,
-
     pub title: Option<String>,
-
     pub uploader: Option<String>,
-
     pub playlist_count: Option<usize>,
-
     pub entries: Option<Vec<PlaylistEntry>>,
+}
+
+/// A single resolved download job passed to the Download Runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadJob {
+    pub format_spec: String,
+    pub is_audio: bool,
+    pub label: String,
+}
+
+impl DownloadJob {
+    pub fn new(
+        format_spec: impl Into<String>,
+        is_audio: bool,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            format_spec: format_spec.into(),
+            is_audio,
+            label: label.into(),
+        }
+    }
+}
+
+/// Scope for a `yt-dlp` download command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadScope<'a> {
+    SingleVideo,
+    Playlist { items: Option<&'a str> },
+}
+
+/// Seam for running `yt-dlp` subprocesses (production colorized runner vs. test recorder).
+pub trait CommandRunner {
+    fn run(&mut self, args: &[String]) -> Result<RunOutcome>;
+}
+
+/// Production adapter that invokes `yt-dlp` through the colorizer.
+pub struct YtDlpColorizedRunner;
+
+impl CommandRunner for YtDlpColorizedRunner {
+    fn run(&mut self, args: &[String]) -> Result<RunOutcome> {
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args(args);
+        crate::colorizer::execute_with_colorizer(cmd)
+    }
+}
+
+/// Details of an individual failed job within a download series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobFailure {
+    pub index: usize,
+    pub job: DownloadJob,
+    pub reason: String,
+}
+
+/// Aggregated result of executing a single or multi-version download series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesReport {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: Vec<JobFailure>,
+    pub interrupted: bool,
+}
+
+impl SeriesReport {
+    pub fn has_failures(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    pub fn all_succeeded(&self) -> bool {
+        !self.interrupted && self.failed.is_empty() && self.succeeded == self.total
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -78,7 +136,10 @@ impl Format {
             return false;
         }
         self.acodec.as_deref().unwrap_or("none") != "none"
-            || matches!(self.ext.as_str(), "m4a" | "aac" | "opus" | "mp3" | "ogg" | "flac" | "wav")
+            || matches!(
+                self.ext.as_str(),
+                "m4a" | "aac" | "opus" | "mp3" | "ogg" | "flac" | "wav"
+            )
             || self.abr.is_some()
             || self.asr.is_some()
             || self.audio_channels.is_some()
@@ -93,13 +154,11 @@ impl Format {
         let rate_kbps = if self.is_audio_only() {
             self.abr.or(self.tbr)
         } else if self.is_muxed() {
-            self.tbr.or_else(|| {
-                match (self.vbr, self.abr) {
-                    (Some(v), Some(a)) => Some(v + a),
-                    (Some(v), None) => Some(v),
-                    (None, Some(a)) => Some(a),
-                    _ => None,
-                }
+            self.tbr.or_else(|| match (self.vbr, self.abr) {
+                (Some(v), Some(a)) => Some(v + a),
+                (Some(v), None) => Some(v),
+                (None, Some(a)) => Some(a),
+                _ => None,
             })
         } else {
             self.vbr.or(self.tbr)
@@ -155,7 +214,6 @@ impl Format {
 
         if let Some(kbps) = rate_kbps {
             let rounded = kbps.round() as u64;
-
             if rounded > 0 {
                 format!("{}k", rounded)
             } else {
@@ -182,8 +240,10 @@ impl Format {
         let a = self.acodec.as_deref().unwrap_or("none");
 
         if v == "none" && a == "none" {
-            let is_known_audio = matches!(self.ext.as_str(), "m4a" | "aac" | "opus" | "mp3" | "ogg" | "flac" | "wav")
-                || self.abr.is_some()
+            let is_known_audio = matches!(
+                self.ext.as_str(),
+                "m4a" | "aac" | "opus" | "mp3" | "ogg" | "flac" | "wav"
+            ) || self.abr.is_some()
                 || self.asr.is_some()
                 || self.audio_channels.is_some()
                 || self.resolution.as_deref() == Some("audio only");
@@ -252,12 +312,10 @@ impl Format {
     pub fn fps_clean(&self) -> String {
         if let Some(f) = self.fps {
             let rounded = f.round();
-
             if rounded > 0.0 {
                 return format!("{}", rounded as u32);
             }
         }
-
         "-".to_string()
     }
 
@@ -267,13 +325,11 @@ impl Format {
                 return true;
             }
         }
-
         if let Some(ref note) = self.format_note {
             if note.to_uppercase().contains("HDR") {
                 return true;
             }
         }
-
         false
     }
 
@@ -433,25 +489,21 @@ pub fn sort_and_filter_formats(formats: &[Format]) -> Vec<Format> {
         .collect();
 
     valid.sort_by(|a, b| {
-        // Audio-only at the bottom
         if a.is_audio_only() != b.is_audio_only() {
             return a.is_audio_only().cmp(&b.is_audio_only());
         }
 
         if a.is_audio_only() && b.is_audio_only() {
-            // Audio quality ranking (Opus > AAC > MP3)
             if a.acodec_rank() != b.acodec_rank() {
                 return a.acodec_rank().cmp(&b.acodec_rank());
             }
 
-            // Audio channel count (5.1 > stereo)
             let a_ch = a.audio_channels.unwrap_or(2);
             let b_ch = b.audio_channels.unwrap_or(2);
             if a_ch != b_ch {
                 return b_ch.cmp(&a_ch);
             }
 
-            // Audio bitrate descending
             let a_abr = a.abr.or(a.tbr).unwrap_or(0.0) as u64;
             let b_abr = b.abr.or(b.tbr).unwrap_or(0.0) as u64;
             if a_abr != b_abr {
@@ -463,38 +515,32 @@ pub fn sort_and_filter_formats(formats: &[Format]) -> Vec<Format> {
             return b_size.cmp(&a_size);
         }
 
-        // Video streams: Height descending (8K -> 4K -> 1440p -> 1080p -> ...)
         let a_h = a.height.unwrap_or(0);
         let b_h = b.height.unwrap_or(0);
         if a_h != b_h {
             return b_h.cmp(&a_h);
         }
 
-        // Within the same height: Premium streams rank above standard streams
         if a.is_premium() != b.is_premium() {
             return b.is_premium().cmp(&a.is_premium());
         }
 
-        // Effective bitrate descending (taking codec efficiency into account)
         let a_eff = a.effective_bitrate() as u64;
         let b_eff = b.effective_bitrate() as u64;
         if a_eff != b_eff {
             return b_eff.cmp(&a_eff);
         }
 
-        // FPS descending (60fps > 30fps)
         let a_fps = a.fps.map(|f| f.round() as u32).unwrap_or(0);
         let b_fps = b.fps.map(|f| f.round() as u32).unwrap_or(0);
         if a_fps != b_fps {
             return b_fps.cmp(&a_fps);
         }
 
-        // Codec rank (AV1 > VP9 > HEVC > H264)
         if a.vcodec_rank() != b.vcodec_rank() {
             return a.vcodec_rank().cmp(&b.vcodec_rank());
         }
 
-        // Filesize / bitrate descending
         let a_size = a.filesize.or(a.filesize_approx).unwrap_or(0);
         let b_size = b.filesize.or(b.filesize_approx).unwrap_or(0);
         b_size.cmp(&a_size)
@@ -504,12 +550,14 @@ pub fn sort_and_filter_formats(formats: &[Format]) -> Vec<Format> {
 }
 
 pub fn find_best_audio<'a>(formats: &'a [Format]) -> Option<&'a Format> {
-    // Strictly prioritize dedicated audio-only streams (is_audio_only())
     formats
         .iter()
         .find(|f| f.is_audio_only())
-        // Fallback to pre-muxed audio only if no audio-only streams exist
-        .or_else(|| formats.iter().find(|f| f.acodec.as_deref().unwrap_or("none") != "none"))
+        .or_else(|| {
+            formats
+                .iter()
+                .find(|f| f.acodec.as_deref().unwrap_or("none") != "none")
+        })
 }
 
 pub fn is_playlist_url(url: &str) -> bool {
@@ -557,162 +605,181 @@ pub fn strip_playlist_params(url: &str) -> String {
     out
 }
 
+/// Single codec-filter mapping shared across CLI quick modes and playlist presets.
+fn codec_filter(codec: &str) -> &'static str {
+    match codec.to_lowercase().as_str() {
+        "av1" => "[vcodec^=av01]",
+        "vp9" => "[vcodec^=vp09]",
+        "hevc" => "[vcodec^=hvc1]",
+        "h264" => "[vcodec^=avc1]",
+        _ => "",
+    }
+}
+
+/// Builds a height-capped (or unconstrained) `yt-dlp` format selector with optional codec preference.
+fn build_height_selector(max_height: Option<u32>, codec: &str, final_fallback: &str) -> String {
+    let cf = codec_filter(codec);
+    match max_height {
+        Some(h) => {
+            if cf.is_empty() {
+                format!(
+                    "bv*[height<={h}]+ba/b[height<={h}]/{final_fallback}"
+                )
+            } else {
+                format!(
+                    "bv*[height<={h}]{cf}+ba/bv*[height<={h}]+ba/b[height<={h}]/{final_fallback}"
+                )
+            }
+        }
+        None => {
+            if cf.is_empty() {
+                "bv*+ba/b".to_string()
+            } else {
+                format!("bv*{cf}+ba/bv*+ba/b")
+            }
+        }
+    }
+}
+
+/// Heuristic for detecting audio-only format strings passed directly via CLI `-f`.
+/// Interactive TUI jobs set `DownloadJob::is_audio` authoritatively from `Format::is_audio_only()`.
+pub fn is_audio_format_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed == "ba"
+        || trimmed == "ba/b"
+        || trimmed.starts_with("ba[")
+        || trimmed == "bestaudio"
+        || trimmed.starts_with("bestaudio[")
+        || trimmed.starts_with("bestaudio/")
+}
+
 pub fn build_format_string(mode: &str, codec: &str, custom_format: Option<&str>) -> String {
     if let Some(f) = custom_format {
         return f.to_string();
     }
 
-    let codec_filter = match codec.to_lowercase().as_str() {
-        "av1" => "[vcodec^=av01]",
-
-        "vp9" => "[vcodec^=vp09]",
-
-        "hevc" => "[vcodec^=hvc1]",
-
-        "h264" => "[vcodec^=avc1]",
-
-        _ => "",
-    };
-
     match mode {
-        "quick-max" => {
-            if codec_filter.is_empty() {
-                "bv*+ba/b".to_string()
-            } else {
-                format!("bv*{}+ba/bv*+ba/b", codec_filter)
-            }
-        }
-
-        "quick-1080p" => {
-            if codec_filter.is_empty() {
-                "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b".to_string()
-            } else {
-                format!(
-                    "bv*[height<=1080]{}+ba/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
-                    codec_filter
-                )
-            }
-        }
-
-        "quick-4k" => {
-            if codec_filter.is_empty() {
-                "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b".to_string()
-            } else {
-                format!(
-                    "bv*[height<=2160]{}+ba/bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
-                    codec_filter
-                )
-            }
-        }
-
+        "quick-max" => build_height_selector(None, codec, "bv*+ba/b"),
+        "quick-1080p" => build_height_selector(Some(1080), codec, "bv*+ba/b"),
+        "quick-4k" => build_height_selector(Some(2160), codec, "bv*+ba/b"),
         _ => "bv*+ba/b".to_string(),
     }
 }
 
 pub fn build_playlist_format(preset: &str, codec: &str) -> (String, bool) {
-    let codec_filter = match codec.to_lowercase().as_str() {
-        "av1" => "[vcodec^=av01]",
-
-        "vp9" => "[vcodec^=vp09]",
-
-        "hevc" => "[vcodec^=hvc1]",
-
-        "h264" => "[vcodec^=avc1]",
-
-        _ => "",
-    };
-
     match preset.to_lowercase().as_str() {
         "audio" | "6" => ("ba/b".to_string(), true),
+        "720p" | "5" => (build_height_selector(Some(720), codec, "best"), false),
+        "1080p" | "4" => (build_height_selector(Some(1080), codec, "best"), false),
+        "1440p" | "2k" | "3" => (build_height_selector(Some(1440), codec, "best"), false),
+        "2160p" | "4k" | "2" => (build_height_selector(Some(2160), codec, "best"), false),
+        _ => (build_height_selector(None, codec, "best"), false),
+    }
+}
 
-        "720p" | "5" => {
-            if codec_filter.is_empty() {
-                ("bv*[height<=720]+ba/b[height<=720]/best".to_string(), false)
-            } else {
-                (
-                    format!(
-                        "bv*[height<=720]{}+ba/bv*[height<=720]+ba/b[height<=720]/best",
-                        codec_filter
-                    ),
-                    false,
-                )
-            }
-        }
-
-        "1080p" | "4" => {
-            if codec_filter.is_empty() {
-                (
-                    "bv*[height<=1080]+ba/b[height<=1080]/best".to_string(),
-                    false,
-                )
-            } else {
-                (
-                    format!(
-                        "bv*[height<=1080]{}+ba/bv*[height<=1080]+ba/b[height<=1080]/best",
-                        codec_filter
-                    ),
-                    false,
-                )
-            }
-        }
-
-        "1440p" | "2k" | "3" => {
-            if codec_filter.is_empty() {
-                (
-                    "bv*[height<=1440]+ba/b[height<=1440]/best".to_string(),
-                    false,
-                )
-            } else {
-                (
-                    format!(
-                        "bv*[height<=1440]{}+ba/bv*[height<=1440]+ba/b[height<=1440]/best",
-                        codec_filter
-                    ),
-                    false,
-                )
-            }
-        }
-
-        "2160p" | "4k" | "2" => {
-            if codec_filter.is_empty() {
-                (
-                    "bv*[height<=2160]+ba/b[height<=2160]/best".to_string(),
-                    false,
-                )
-            } else {
-                (
-                    format!(
-                        "bv*[height<=2160]{}+ba/bv*[height<=2160]+ba/b[height<=2160]/best",
-                        codec_filter
-                    ),
-                    false,
-                )
-            }
-        }
-
-        _ => {
-            if codec_filter.is_empty() {
-                ("bv*+ba/b".to_string(), false)
-            } else {
-                (format!("bv*{}+ba/bv*+ba/b", codec_filter), false)
-            }
+/// Resolves CLI options (`--mode`, `--codec`, and optional comma-separated `-f`)
+/// into one or more sequential `DownloadJob`s.
+pub fn resolve_cli_jobs(mode: &str, codec: &str, custom_format: Option<&str>) -> Vec<DownloadJob> {
+    if let Some(raw) = custom_format {
+        let parts: Vec<DownloadJob> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|spec| DownloadJob::new(spec, is_audio_format_spec(spec), spec))
+            .collect();
+        if !parts.is_empty() {
+            return parts;
         }
     }
+
+    let spec = build_format_string(mode, codec, None);
+    let is_audio = is_audio_format_spec(&spec);
+    vec![DownloadJob::new(spec.clone(), is_audio, spec)]
+}
+
+/// Builds the complete `yt-dlp` argument vector for any single, series, or playlist job.
+pub fn build_ytdlp_args(
+    url: &str,
+    job: &DownloadJob,
+    scope: DownloadScope<'_>,
+    deps: &Dependencies,
+    config: &Config,
+    use_cookies: bool,
+) -> Vec<String> {
+    let mut args = deps.client_args();
+
+    if use_cookies {
+        if let Some(cookie_path) = config.get_cookie_for_url(url) {
+            args.push("--cookies".to_string());
+            args.push(cookie_path.to_string_lossy().to_string());
+        }
+    }
+
+    args.push("-P".to_string());
+    args.push(config.download_dir.to_string_lossy().to_string());
+
+    let template = match scope {
+        DownloadScope::SingleVideo => {
+            args.push("--no-playlist".to_string());
+            if job.is_audio {
+                &config.audio_template
+            } else {
+                &config.video_template
+            }
+        }
+        DownloadScope::Playlist { .. } => {
+            args.push("--yes-playlist".to_string());
+            args.push("--ignore-errors".to_string());
+            if job.is_audio {
+                &config.playlist_audio_template
+            } else {
+                &config.playlist_video_template
+            }
+        }
+    };
+
+    args.push("-o".to_string());
+    args.push(template.clone());
+
+    // Rich media embedding
+    args.push("--embed-chapters".to_string());
+    args.push("--embed-thumbnail".to_string());
+    args.push("--convert-thumbnails".to_string());
+    args.push("png".to_string());
+
+    if !job.is_audio {
+        args.push("--merge-output-format".to_string());
+        args.push("mkv".to_string());
+        args.push("--remux-video".to_string());
+        args.push("mkv".to_string());
+        args.push("--embed-subs".to_string());
+        args.push("--sub-langs".to_string());
+        args.push("en.*,en".to_string());
+    }
+
+    args.push("-f".to_string());
+    args.push(job.format_spec.clone());
+
+    if let DownloadScope::Playlist { items: Some(range) } = scope {
+        let trimmed = range.trim();
+        if !trimmed.is_empty() {
+            args.push("--playlist-items".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+
+    args.push(url.to_string());
+    args
 }
 
 pub fn fetch_metadata(
     url: &str,
-
     deps: &Dependencies,
-
     config: &Config,
-
     use_cookies: bool,
 ) -> Result<VideoMeta> {
     let mut cmd = Command::new("yt-dlp");
-
     cmd.arg("--dump-json").arg("--no-playlist");
-
     cmd.args(deps.client_args());
 
     if use_cookies {
@@ -729,14 +796,12 @@ pub fn fetch_metadata(
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-
         anyhow::bail!("yt-dlp metadata dump failed: {}", err);
     }
 
     let mut meta: VideoMeta =
         serde_json::from_slice(&output.stdout).context("Failed to parse yt-dlp JSON output")?;
 
-    // Thread duration to populate estimated filesize for streams missing filesize and filesize_approx
     if let Some(dur) = meta.duration {
         if dur > 0.0 {
             if let Some(ref mut formats) = meta.formats {
@@ -754,17 +819,12 @@ pub fn fetch_metadata(
 
 pub fn fetch_playlist_metadata(
     url: &str,
-
     deps: &Dependencies,
-
     config: &Config,
-
     use_cookies: bool,
 ) -> Result<PlaylistMeta> {
     let mut cmd = Command::new("yt-dlp");
-
     cmd.arg("--flat-playlist").arg("--dump-single-json");
-
     cmd.args(deps.client_args());
 
     if use_cookies {
@@ -781,7 +841,6 @@ pub fn fetch_playlist_metadata(
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-
         anyhow::bail!("yt-dlp playlist metadata dump failed: {}", err);
     }
 
@@ -791,174 +850,215 @@ pub fn fetch_playlist_metadata(
     Ok(meta)
 }
 
-pub fn execute_download(
+/// Runs a single or multi-version series of downloads sequentially through a `CommandRunner`.
+/// Continues on per-version failures and aborts immediately on `RunOutcome::Interrupted` (`Ctrl+C`).
+pub fn execute_download_series_with_runner<R, F>(
     url: &str,
-
-    format_spec: Option<&str>,
-
-    mode: &str,
-
-    codec: &str,
-
+    jobs: &[DownloadJob],
     deps: &Dependencies,
-
     config: &Config,
-
     use_cookies: bool,
-) -> Result<()> {
-    let mut cmd = Command::new("yt-dlp");
+    runner: &mut R,
+    mut on_job_start: F,
+) -> SeriesReport
+where
+    R: CommandRunner,
+    F: FnMut(usize, usize, &DownloadJob),
+{
+    let total = jobs.len();
+    let mut succeeded = 0usize;
+    let mut failed = Vec::new();
+    let mut interrupted = false;
 
-    cmd.args(deps.client_args());
+    for (idx, job) in jobs.iter().enumerate() {
+        let step = idx + 1;
+        on_job_start(step, total, job);
 
-    if use_cookies {
-        if let Some(cookie_path) = config.get_cookie_for_url(url) {
-            cmd.arg("--cookies").arg(cookie_path);
+        let args = build_ytdlp_args(
+            url,
+            job,
+            DownloadScope::SingleVideo,
+            deps,
+            config,
+            use_cookies,
+        );
+
+        match runner.run(&args) {
+            Ok(RunOutcome::Completed) => {
+                succeeded += 1;
+            }
+            Ok(RunOutcome::Interrupted) => {
+                interrupted = true;
+                break;
+            }
+            Ok(RunOutcome::Failed(code)) => {
+                let reason = match code {
+                    Some(c) => format!("yt-dlp exited with status {}", c),
+                    None => "yt-dlp exited with an unknown error".to_string(),
+                };
+                failed.push(JobFailure {
+                    index: step,
+                    job: job.clone(),
+                    reason,
+                });
+            }
+            Err(e) => {
+                failed.push(JobFailure {
+                    index: step,
+                    job: job.clone(),
+                    reason: e.to_string(),
+                });
+            }
         }
     }
 
-    cmd.arg("-P").arg(&config.download_dir);
-
-    cmd.arg("--no-playlist");
-
-    let final_format = build_format_string(mode, codec, format_spec);
-
-    let is_audio =
-        final_format == "ba" || final_format == "ba/b" || final_format.starts_with("ba[");
-
-    let template = if is_audio {
-        &config.audio_template
-    } else {
-        &config.video_template
-    };
-
-    cmd.arg("-o").arg(template);
-
-    // Rich media embedding
-
-    cmd.arg("--embed-chapters");
-
-    cmd.arg("--embed-thumbnail");
-
-    cmd.arg("--convert-thumbnails").arg("png");
-
-    if !is_audio {
-        cmd.arg("--merge-output-format").arg("mkv");
-
-        cmd.arg("--remux-video").arg("mkv");
-
-        cmd.arg("--embed-subs");
-
-        cmd.arg("--sub-langs").arg("en.*,en");
+    SeriesReport {
+        total,
+        succeeded,
+        failed,
+        interrupted,
     }
+}
 
-    cmd.arg("-f").arg(&final_format);
+pub fn execute_download_series<F>(
+    url: &str,
+    jobs: &[DownloadJob],
+    deps: &Dependencies,
+    config: &Config,
+    use_cookies: bool,
+    on_job_start: F,
+) -> SeriesReport
+where
+    F: FnMut(usize, usize, &DownloadJob),
+{
+    let mut runner = YtDlpColorizedRunner;
+    execute_download_series_with_runner(
+        url,
+        jobs,
+        deps,
+        config,
+        use_cookies,
+        &mut runner,
+        on_job_start,
+    )
+}
 
-    cmd.arg(url);
-
-    crate::colorizer::execute_with_colorizer(cmd)
+pub fn execute_playlist_download_with_runner<R: CommandRunner>(
+    url: &str,
+    format_spec: &str,
+    is_audio: bool,
+    items: Option<&str>,
+    deps: &Dependencies,
+    config: &Config,
+    use_cookies: bool,
+    runner: &mut R,
+) -> Result<RunOutcome> {
+    let job = DownloadJob::new(format_spec, is_audio, format_spec);
+    let args = build_ytdlp_args(
+        url,
+        &job,
+        DownloadScope::Playlist { items },
+        deps,
+        config,
+        use_cookies,
+    );
+    runner.run(&args)
 }
 
 pub fn execute_playlist_download(
     url: &str,
-
     format_spec: &str,
-
     is_audio: bool,
-
     items: Option<&str>,
-
     deps: &Dependencies,
-
     config: &Config,
-
     use_cookies: bool,
-) -> Result<()> {
-    let mut cmd = Command::new("yt-dlp");
-
-    cmd.args(deps.client_args());
-
-    if use_cookies {
-        if let Some(cookie_path) = config.get_cookie_for_url(url) {
-            cmd.arg("--cookies").arg(cookie_path);
-        }
-    }
-
-    cmd.arg("-P").arg(&config.download_dir);
-
-    cmd.arg("--yes-playlist");
-
-    cmd.arg("--ignore-errors");
-
-    let template = if is_audio {
-        &config.playlist_audio_template
-    } else {
-        &config.playlist_video_template
-    };
-
-    cmd.arg("-o").arg(template);
-
-    // Rich media embedding
-
-    cmd.arg("--embed-chapters");
-
-    cmd.arg("--embed-thumbnail");
-
-    cmd.arg("--convert-thumbnails").arg("png");
-
-    if !is_audio {
-        cmd.arg("--merge-output-format").arg("mkv");
-
-        cmd.arg("--remux-video").arg("mkv");
-
-        cmd.arg("--embed-subs");
-
-        cmd.arg("--sub-langs").arg("en.*,en");
-    }
-
-    cmd.arg("-f").arg(format_spec);
-
-    if let Some(item_range) = items {
-        let trimmed = item_range.trim();
-
-        if !trimmed.is_empty() {
-            cmd.arg("--playlist-items").arg(trimmed);
-        }
-    }
-
-    cmd.arg(url);
-
-    crate::colorizer::execute_with_colorizer(cmd)
+) -> Result<RunOutcome> {
+    let mut runner = YtDlpColorizedRunner;
+    execute_playlist_download_with_runner(
+        url,
+        format_spec,
+        is_audio,
+        items,
+        deps,
+        config,
+        use_cookies,
+        &mut runner,
+    )
 }
 
 pub fn update_ytdlp() -> Result<()> {
     println!("\x1b[36m>> Checking for yt-dlp updates (yt-dlp -U)...\x1b[0m");
 
     let mut cmd = Command::new("yt-dlp");
-
     cmd.arg("-U");
-
     cmd.stdin(Stdio::inherit());
-
     cmd.stdout(Stdio::inherit());
-
     cmd.stderr(Stdio::inherit());
 
     let status = cmd.status().context("Failed to run yt-dlp -U")?;
-
     if !status.success() {
         anyhow::bail!("yt-dlp update exited with status {}", status);
     }
 
     println!("\x1b[32m>> yt-dlp update completed successfully.\x1b[0m");
-
     Ok(())
 }
 
 #[cfg(test)]
-
 mod tests {
-
     use super::*;
+    use std::path::PathBuf;
+
+    struct FakeRunner {
+        outcomes: Vec<Result<RunOutcome>>,
+        calls: Vec<Vec<String>>,
+    }
+
+    impl FakeRunner {
+        fn new(outcomes: Vec<Result<RunOutcome>>) -> Self {
+            Self {
+                outcomes,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&mut self, args: &[String]) -> Result<RunOutcome> {
+            self.calls.push(args.to_vec());
+            if self.outcomes.is_empty() {
+                Ok(RunOutcome::Completed)
+            } else {
+                self.outcomes.remove(0)
+            }
+        }
+    }
+
+    fn test_deps() -> Dependencies {
+        Dependencies {
+            ytdlp: true,
+            ffmpeg: true,
+            aria2: false,
+            js_runtime: Some("node".to_string()),
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            aria2_path: None,
+        }
+    }
+
+    fn test_config() -> Config {
+        Config {
+            download_dir: PathBuf::from("/tmp/VampYTD"),
+            cookies_yt: Some(PathBuf::from("/tmp/cookies-yt.txt")),
+            cookies_jhs: None,
+            video_template: "%(title)s [%(height)sp] [%(vcodec)s] [%(format_id)s].%(ext)s"
+                .to_string(),
+            audio_template: "%(title)s [%(acodec)s] [%(format_id)s].%(ext)s".to_string(),
+            playlist_video_template: "%(playlist_title)s/%(title)s.%(ext)s".to_string(),
+            playlist_audio_template: "%(playlist_title)s/%(title)s.%(ext)s".to_string(),
+        }
+    }
 
     #[test]
     fn test_bitrate_clean_numeric() {
@@ -976,10 +1076,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Video stream prefers vbr -> "2540k"
         assert_eq!(fmt.bitrate_clean(), "2540k");
 
-        // Audio stream prefers abr -> "128k"
         let audio_fmt = Format {
             format_id: "251".to_string(),
             ext: "webm".to_string(),
@@ -992,7 +1090,6 @@ mod tests {
 
         assert_eq!(audio_fmt.bitrate_clean(), "128k");
 
-        // Missing bitrate defaults to "-"
         fmt.vbr = None;
         fmt.tbr = None;
         assert_eq!(fmt.bitrate_clean(), "-");
@@ -1085,9 +1182,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Formats list with muxed (#18) before audio_only (#251)
         let formats = vec![video_only, muxed, audio_only];
-
         let best = find_best_audio(&formats).expect("Should find an audio stream");
         assert_eq!(best.format_id, "251");
         assert_eq!(best.acodec_with_lang(), "Opus [hi]");
@@ -1109,13 +1204,12 @@ mod tests {
         assert_eq!(fmt.size_string(), "-");
         assert!(!fmt.is_size_estimated());
 
-        // Duration of 198.0s at 4362 kbps -> ~108 MB
         let est = fmt.calculate_estimated_size(198.0);
         assert!(est.is_some());
         fmt.filesize_approx = est;
 
         assert!(fmt.is_size_estimated());
-        assert!(fmt.size_string().starts_with("~"));
+        assert!(fmt.size_string().starts_with('~'));
         assert!(fmt.size_string().ends_with("MB"));
     }
 
@@ -1179,7 +1273,6 @@ mod tests {
         let raw = vec![h264_1080, av1_1080, premium];
         let sorted = sort_and_filter_formats(&raw);
 
-        // Format 616 must be ranked first among 1080p
         assert_eq!(sorted[0].format_id, "616");
         assert!(sorted[0].res_clean().contains("[PREM]"));
     }
@@ -1236,7 +1329,9 @@ mod tests {
     #[test]
     fn test_playlist_url_and_stripping() {
         assert!(is_playlist_url("https://www.youtube.com/playlist?list=PL123"));
-        assert!(!is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123"));
+        assert!(!is_playlist_url(
+            "https://www.youtube.com/watch?v=abc&list=PL123"
+        ));
         assert_eq!(
             strip_playlist_params("https://www.youtube.com/watch?v=abc&list=PL123&index=2"),
             "https://www.youtube.com/watch?v=abc"
@@ -1249,5 +1344,126 @@ mod tests {
             strip_playlist_params("https://www.youtube.com/playlist?list=PL123"),
             "https://www.youtube.com/playlist?list=PL123"
         );
+    }
+
+    #[test]
+    fn test_unified_format_and_playlist_builders() {
+        assert_eq!(
+            build_format_string("quick-1080p", "av1", None),
+            "bv*[height<=1080][vcodec^=av01]+ba/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
+        );
+        assert_eq!(
+            build_format_string("quick-4k", "auto", None),
+            "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b"
+        );
+        assert_eq!(
+            build_playlist_format("1080p", "vp9"),
+            (
+                "bv*[height<=1080][vcodec^=vp09]+ba/bv*[height<=1080]+ba/b[height<=1080]/best"
+                    .to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            build_playlist_format("audio", "av1"),
+            ("ba/b".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cli_jobs_splits_comma_series() {
+        let jobs = resolve_cli_jobs("interactive", "auto", Some("401+ba, 313+251 , ba "));
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].format_spec, "401+ba");
+        assert!(!jobs[0].is_audio);
+        assert_eq!(jobs[1].format_spec, "313+251");
+        assert!(!jobs[1].is_audio);
+        assert_eq!(jobs[2].format_spec, "ba");
+        assert!(jobs[2].is_audio);
+    }
+
+    #[test]
+    fn test_build_ytdlp_args_distinguishes_video_and_audio() {
+        let deps = test_deps();
+        let cfg = test_config();
+
+        let video_job = DownloadJob::new("401+251", false, "4K AV1");
+        let v_args = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=abc",
+            &video_job,
+            DownloadScope::SingleVideo,
+            &deps,
+            &cfg,
+            true,
+        );
+        assert!(v_args.contains(&"--remux-video".to_string()));
+        assert!(v_args.contains(&"--embed-subs".to_string()));
+        assert!(v_args.contains(&cfg.video_template));
+        assert!(v_args.contains(&"401+251".to_string()));
+
+        // Explicit audio format ID with is_audio=true must use audio_template and skip mkv/subs
+        let audio_job = DownloadJob::new("251", true, "Opus [en]");
+        let a_args = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=abc",
+            &audio_job,
+            DownloadScope::SingleVideo,
+            &deps,
+            &cfg,
+            true,
+        );
+        assert!(!a_args.contains(&"--remux-video".to_string()));
+        assert!(!a_args.contains(&"--embed-subs".to_string()));
+        assert!(a_args.contains(&cfg.audio_template));
+        assert!(a_args.contains(&"251".to_string()));
+    }
+
+    #[test]
+    fn test_series_runner_continues_on_failure_and_aborts_on_ctrl_c() {
+        let deps = test_deps();
+        let cfg = test_config();
+        let jobs = vec![
+            DownloadJob::new("401+ba", false, "4K AV1"),
+            DownloadJob::new("313+ba", false, "4K VP9"),
+            DownloadJob::new("251", true, "Opus"),
+        ];
+
+        // Case 1: Job 1 fails, Jobs 2 & 3 still run
+        let mut runner = FakeRunner::new(vec![
+            Ok(RunOutcome::Failed(Some(1))),
+            Ok(RunOutcome::Completed),
+            Ok(RunOutcome::Completed),
+        ]);
+        let mut steps = Vec::new();
+        let report = execute_download_series_with_runner(
+            "https://www.youtube.com/watch?v=abc",
+            &jobs,
+            &deps,
+            &cfg,
+            false,
+            &mut runner,
+            |step, total, _| steps.push((step, total)),
+        );
+        assert_eq!(steps, vec![(1, 3), (2, 3), (3, 3)]);
+        assert_eq!(runner.calls.len(), 3);
+        assert_eq!(report.succeeded, 2);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].job.format_spec, "401+ba");
+        assert!(!report.interrupted);
+
+        // Case 2: Ctrl+C on Job 1 aborts Jobs 2 & 3 immediately
+        let mut runner2 = FakeRunner::new(vec![Ok(RunOutcome::Interrupted)]);
+        let report2 = execute_download_series_with_runner(
+            "https://www.youtube.com/watch?v=abc",
+            &jobs,
+            &deps,
+            &cfg,
+            false,
+            &mut runner2,
+            |_, _, _| {},
+        );
+        assert_eq!(runner2.calls.len(), 1);
+        assert!(report2.interrupted);
+        assert_eq!(report2.succeeded, 0);
+        assert!(report2.failed.is_empty());
     }
 }

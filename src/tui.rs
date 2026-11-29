@@ -16,10 +16,10 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Row, Table, TableState},
     Terminal,
 };
-use std::collections::HashSet;
 use std::io::{self, Stdout};
 
-use crate::downloader::{self, Format, PlaylistMeta, VideoMeta};
+use crate::downloader::{self, DownloadJob, Format, PlaylistMeta, VideoMeta};
+use crate::selection::{resolve_selection, SelectionMode, TagState};
 
 // VampYTD Brand Kit Palette
 const VAMP_RED: Color = Color::Rgb(255, 10, 33);
@@ -39,7 +39,7 @@ enum QuickFilter {
     HDPlus,
 }
 
-pub fn run_format_picker(meta: &VideoMeta) -> Result<Option<String>> {
+pub fn run_format_picker(meta: &VideoMeta) -> Result<Option<Vec<DownloadJob>>> {
     let raw_formats = match &meta.formats {
         Some(f) if !f.is_empty() => f.clone(),
         _ => anyhow::bail!("No formats available for this video"),
@@ -69,8 +69,8 @@ fn tui_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     meta: &VideoMeta,
     formats: &[Format],
-) -> Result<Option<String>> {
-    let mut selected_indices: HashSet<usize> = HashSet::new();
+) -> Result<Option<Vec<DownloadJob>>> {
+    let mut tags = TagState::new();
     let mut table_state = TableState::default();
     table_state.select(Some(0));
 
@@ -140,6 +140,11 @@ fn tui_loop(
             table_state.select(Some(0));
         }
 
+        let focused_orig_idx = table_state
+            .selected()
+            .and_then(|sel| filtered_indices.get(sel).copied());
+        let plan = resolve_selection(formats, tags.as_slice(), focused_orig_idx);
+
         // Render UI
         terminal.draw(|f| {
             let chunks = Layout::default()
@@ -148,7 +153,7 @@ fn tui_loop(
                     Constraint::Length(3), // Header title
                     Constraint::Length(3), // Search bar & quick filter pills
                     Constraint::Min(6),    // Formats Table
-                    Constraint::Length(1), // Dynamic selection / auto-pairing status line
+                    Constraint::Length(1), // Dynamic selection / combine / series status line
                     Constraint::Length(3), // Status / Help
                 ])
                 .split(f.area());
@@ -157,7 +162,12 @@ fn tui_loop(
             let title_text = format!(" VampYTD — {} ", meta.title);
             let uploader_text = meta.uploader.as_deref().unwrap_or("YouTube");
             let header_p = Paragraph::new(vec![Line::from(vec![
-                Span::styled(&title_text, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    &title_text,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!("({})", uploader_text), Style::default().fg(VAMP_MUTED)),
             ])])
             .block(
@@ -175,20 +185,44 @@ fn tui_loop(
             };
 
             let filter_badge = match quick_filter {
-                QuickFilter::All => Span::styled(" [All streams] ", Style::default().fg(Color::White)),
-                QuickFilter::VideoOnly => Span::styled(" [Video only] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                QuickFilter::AudioOnly => Span::styled(" [Audio only] ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-                QuickFilter::HDPlus => Span::styled(" [1080p+] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                QuickFilter::All => {
+                    Span::styled(" [All streams] ", Style::default().fg(Color::White))
+                }
+                QuickFilter::VideoOnly => Span::styled(
+                    " [Video only] ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                QuickFilter::AudioOnly => Span::styled(
+                    " [Audio only] ",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                QuickFilter::HDPlus => Span::styled(
+                    " [1080p+] ",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
             };
 
-            let search_placeholder = "Press / to search, or filter: [v] Video  [a] Audio  [h] 1080p+";
+            let search_placeholder =
+                "Press / to search, or filter: [v] Video  [a] Audio  [h] 1080p+";
             let search_line = Line::from(vec![
                 filter_badge,
                 Span::styled(" Search: ", Style::default().fg(VAMP_MUTED)),
                 Span::styled(
-                    if query.is_empty() && !is_searching { search_placeholder } else { &query },
+                    if query.is_empty() && !is_searching {
+                        search_placeholder
+                    } else {
+                        &query
+                    },
                     if is_searching {
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(VAMP_MUTED)
                     },
@@ -206,13 +240,18 @@ fn tui_loop(
             // 3. Formats Table (or clean empty-search state)
             if filtered_indices.is_empty() {
                 let empty_msg = if !query.trim().is_empty() {
-                    format!(" No streams match \"{}\" — press [c] to reset filters.", query.trim())
+                    format!(
+                        " No streams match \"{}\" — press [c] to reset filters.",
+                        query.trim()
+                    )
                 } else {
-                    " No streams match the active filter — press [c] to show all streams.".to_string()
+                    " No streams match the active filter — press [c] to show all streams."
+                        .to_string()
                 };
-                let empty_p = Paragraph::new(Line::from(vec![
-                    Span::styled(empty_msg, Style::default().fg(VAMP_MUTED)),
-                ]))
+                let empty_p = Paragraph::new(Line::from(vec![Span::styled(
+                    empty_msg,
+                    Style::default().fg(VAMP_MUTED),
+                )]))
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -221,9 +260,14 @@ fn tui_loop(
                 );
                 f.render_widget(empty_p, chunks[2]);
             } else {
-                let col_header_style = Style::default().fg(VAMP_MIST).add_modifier(Modifier::BOLD);
+                let col_header_style = Style::default()
+                    .fg(VAMP_MIST)
+                    .add_modifier(Modifier::BOLD);
                 let header_row = Row::new(vec![
-                    Span::styled(" SEL", Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        " SEL",
+                        Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled("TYPE", col_header_style),
                     Span::styled("ID", col_header_style),
                     Span::styled("RESOLUTION", col_header_style),
@@ -241,27 +285,48 @@ fn tui_loop(
                     .iter()
                     .map(|&orig_idx| {
                         let fmt = &formats[orig_idx];
-                        let is_tagged = selected_indices.contains(&orig_idx);
-                        let tag_cell = if is_tagged { "[x]" } else { "[ ]" };
-                        let tag_color = if is_tagged { VAMP_RED } else { VAMP_MUTED };
+                        let is_tagged = tags.contains(orig_idx);
 
-                        let type_style = match fmt.stream_type_badge() {
-                            "MUX" => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                            "VID" => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                            _ => Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                        let (tag_cell, tag_color) = if plan.mode == SelectionMode::Series {
+                            if let Some(step) = plan.badge_for(orig_idx) {
+                                (format!("[{}]", step), VAMP_RED)
+                            } else if plan.shared_audio_index == Some(orig_idx) {
+                                ("[+]".to_string(), Color::Magenta)
+                            } else {
+                                ("[ ]".to_string(), VAMP_MUTED)
+                            }
+                        } else if is_tagged {
+                            ("[x]".to_string(), VAMP_RED)
+                        } else {
+                            ("[ ]".to_string(), VAMP_MUTED)
                         };
 
-                        // Reserve high-chroma colors for key quality signals ([PREM], HDR, 4K)
+                        let type_style = match fmt.stream_type_badge() {
+                            "MUX" => Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                            "VID" => Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                            _ => Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        };
+
                         let res_style = if fmt.is_premium() {
                             Style::default().fg(VAMP_GOLD).add_modifier(Modifier::BOLD)
                         } else if fmt.is_audio_only() {
                             Style::default().fg(Color::Magenta)
                         } else if fmt.is_hdr() {
-                            Style::default().fg(VAMP_AMBER).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(VAMP_AMBER)
+                                .add_modifier(Modifier::BOLD)
                         } else if fmt.height.unwrap_or(0) >= 2160 {
                             Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)
                         } else if fmt.height.unwrap_or(0) >= 1080 {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(VAMP_MIST)
                         };
@@ -282,7 +347,9 @@ fn tui_loop(
 
                         let fps_str = fmt.fps_clean();
                         let fps_style = if fps_str == "60" {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(VAMP_MUTED)
                         };
@@ -311,7 +378,10 @@ fn tui_loop(
                         };
 
                         let cells = vec![
-                            Span::styled(format!(" {}", tag_cell), Style::default().fg(tag_color).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                format!(" {}", tag_cell),
+                                Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
+                            ),
                             Span::styled(fmt.stream_type_badge(), type_style),
                             Span::styled(&fmt.format_id, Style::default().fg(Color::White)),
                             Span::styled(fmt.res_clean(), res_style),
@@ -330,12 +400,12 @@ fn tui_loop(
                 let table = Table::new(
                     rows,
                     [
-                        Constraint::Length(5),  // SEL
+                        Constraint::Length(6),  // SEL ([1], [12], [+], [x])
                         Constraint::Length(4),  // TYPE
                         Constraint::Length(5),  // ID
-                        Constraint::Min(14),    // RESOLUTION (flexible)
+                        Constraint::Min(14),    // RESOLUTION
                         Constraint::Length(6),  // VCODEC
-                        Constraint::Min(12),    // ACODEC (flexible)
+                        Constraint::Min(12),    // ACODEC
                         Constraint::Length(3),  // FPS
                         Constraint::Length(7),  // BITRATE
                         Constraint::Length(9),  // SIZE
@@ -347,7 +417,10 @@ fn tui_loop(
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" Available streams ({} shown, ranked by quality) ", filtered_indices.len()))
+                        .title(format!(
+                            " Available streams ({} shown, ranked by quality) ",
+                            filtered_indices.len()
+                        ))
                         .border_style(Style::default().fg(VAMP_SLATE)),
                 )
                 .row_highlight_style(
@@ -361,70 +434,224 @@ fn tui_loop(
                 f.render_stateful_widget(table, chunks[2], &mut table_state);
             }
 
-            // 4. Dynamic Selection & Auto-Pair Status Line
-            let selected_idx = table_state.selected().and_then(|sel| filtered_indices.get(sel).copied());
-
-            let preview_line = if !selected_indices.is_empty() {
-                let count = selected_indices.len();
-                let mut tag_ids: Vec<&str> = selected_indices.iter().map(|&i| formats[i].format_id.as_str()).collect();
-                tag_ids.sort();
-                Line::from(vec![
-                    Span::styled(" >> Tagged: ", Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{} streams [{}]", count, tag_ids.join(" + ")), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                    Span::styled(" — ", Style::default().fg(VAMP_MUTED)),
-                    Span::styled("Press [Enter] to download combined formats", Style::default().fg(Color::White)),
-                ])
-            } else if let Some(idx) = selected_idx {
+            // 4. Dynamic Selection / Combine / Series Preview Line
+            let preview_line = if !tags.is_empty() {
+                match plan.mode {
+                    SelectionMode::Series => {
+                        let shown_limit = 3usize;
+                        let mut parts: Vec<String> = plan
+                            .jobs
+                            .iter()
+                            .take(shown_limit)
+                            .enumerate()
+                            .map(|(i, j)| format!("[{}] {}", i + 1, j.format_spec))
+                            .collect();
+                        if plan.jobs.len() > shown_limit {
+                            parts.push(format!("+{} more", plan.jobs.len() - shown_limit));
+                        }
+                        Line::from(vec![
+                            Span::styled(
+                                format!(" >> Series ({} downloads): ", plan.jobs.len()),
+                                Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                parts.join("  "),
+                                Style::default()
+                                    .fg(Color::Green)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" — ", Style::default().fg(VAMP_MUTED)),
+                            Span::styled(
+                                "Press [Enter] to download in series",
+                                Style::default().fg(Color::White),
+                            ),
+                        ])
+                    }
+                    SelectionMode::Combine => {
+                        let spec = plan
+                            .jobs
+                            .first()
+                            .map(|j| j.format_spec.as_str())
+                            .unwrap_or("");
+                        Line::from(vec![
+                            Span::styled(
+                                " >> Combine: ",
+                                Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("[{}]", spec),
+                                Style::default()
+                                    .fg(Color::Green)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" — ", Style::default().fg(VAMP_MUTED)),
+                            Span::styled(
+                                "Press [Enter] to download merged",
+                                Style::default().fg(Color::White),
+                            ),
+                        ])
+                    }
+                    SelectionMode::Single => {
+                        let job = &plan.jobs[0];
+                        let kind = if job.is_audio {
+                            "audio only"
+                        } else {
+                            "single download"
+                        };
+                        Line::from(vec![
+                            Span::styled(
+                                " >> Tagged: ",
+                                Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("[{}]", job.format_spec),
+                                Style::default()
+                                    .fg(Color::Green)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" ({}) — ", kind),
+                                Style::default().fg(VAMP_MUTED),
+                            ),
+                            Span::styled(
+                                "Press [Enter] to download",
+                                Style::default().fg(Color::White),
+                            ),
+                        ])
+                    }
+                    SelectionMode::Empty => Line::from(vec![Span::styled(
+                        " >> No stream selected",
+                        Style::default().fg(VAMP_MUTED),
+                    )]),
+                }
+            } else if let Some(idx) = focused_orig_idx {
                 let fmt = &formats[idx];
                 if fmt.is_video() && fmt.acodec.as_deref().unwrap_or("none") == "none" {
                     let best_audio = downloader::find_best_audio(formats);
                     let audio_desc = if let Some(a) = best_audio {
-                        format!("#{} {} ({}, {})", a.format_id, a.acodec_with_lang(), a.bitrate_clean(), a.size_string())
+                        format!(
+                            "#{} {} ({}, {})",
+                            a.format_id,
+                            a.acodec_with_lang(),
+                            a.bitrate_clean(),
+                            a.size_string()
+                        )
                     } else {
                         "Best audio (+ba)".to_string()
                     };
 
                     let mut spans = vec![
-                        Span::styled(" >> Selected: ", Style::default().fg(VAMP_MUTED).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("#{} ({} {})", fmt.format_id, fmt.res_clean(), fmt.vcodec_clean()), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(" — Auto-pairs with: ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            " >> Selected: ",
+                            Style::default()
+                                .fg(VAMP_MUTED)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("#{} ({} {})", fmt.format_id, fmt.res_clean(), fmt.vcodec_clean()),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            " — Auto-pairs with: ",
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(audio_desc, Style::default().fg(Color::White)),
                     ];
                     if fmt.is_premium() {
-                        spans.push(Span::styled(" ★ Premium", Style::default().fg(VAMP_GOLD).add_modifier(Modifier::BOLD)));
+                        spans.push(Span::styled(
+                            " ★ Premium",
+                            Style::default().fg(VAMP_GOLD).add_modifier(Modifier::BOLD),
+                        ));
                     }
                     Line::from(spans)
                 } else if fmt.is_muxed() {
                     Line::from(vec![
-                        Span::styled(" >> Selected: ", Style::default().fg(VAMP_MUTED).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("#{} ({} {} + {})", fmt.format_id, fmt.res_clean(), fmt.vcodec_clean(), fmt.acodec_with_lang()), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            " >> Selected: ",
+                            Style::default()
+                                .fg(VAMP_MUTED)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                "#{} ({} {} + {})",
+                                fmt.format_id,
+                                fmt.res_clean(),
+                                fmt.vcodec_clean(),
+                                fmt.acodec_with_lang()
+                            ),
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(" — ", Style::default().fg(VAMP_MUTED)),
-                        Span::styled("Pre-muxed stream (no merge needed)", Style::default().fg(Color::White)),
+                        Span::styled(
+                            "Pre-muxed stream (no merge needed)",
+                            Style::default().fg(Color::White),
+                        ),
                     ])
                 } else {
                     Line::from(vec![
-                        Span::styled(" >> Selected: ", Style::default().fg(VAMP_MUTED).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("#{} {} ({}, {})", fmt.format_id, fmt.acodec_with_lang(), fmt.bitrate_clean(), fmt.size_string()), Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            " >> Selected: ",
+                            Style::default()
+                                .fg(VAMP_MUTED)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                "#{} {} ({}, {})",
+                                fmt.format_id,
+                                fmt.acodec_with_lang(),
+                                fmt.bitrate_clean(),
+                                fmt.size_string()
+                            ),
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(" — ", Style::default().fg(VAMP_MUTED)),
-                        Span::styled("Direct audio extraction", Style::default().fg(Color::White)),
+                        Span::styled(
+                            "Direct audio extraction",
+                            Style::default().fg(Color::White),
+                        ),
                     ])
                 }
             } else {
-                Line::from(vec![
-                    Span::styled(" >> No stream selected", Style::default().fg(VAMP_MUTED)),
-                ])
+                Line::from(vec![Span::styled(
+                    " >> No stream selected",
+                    Style::default().fg(VAMP_MUTED),
+                )])
             };
 
             f.render_widget(Paragraph::new(preview_line), chunks[3]);
 
             // 5. Footer Bar
-            let tagged_count = selected_indices.len();
             let summary = Line::from(vec![
-                Span::styled(format!(" Tagged: {} ", tagged_count), Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)),
-                Span::styled("| [Space]", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" Tagged: {} ", tags.len()),
+                    Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "| [Space]",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(" Tag | ", Style::default().fg(VAMP_MUTED)),
-                Span::styled("[Enter]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[Enter]",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(" Download | ", Style::default().fg(VAMP_MUTED)),
+                Span::styled("[x]", Style::default().fg(VAMP_AMBER)),
+                Span::styled(" Clear | ", Style::default().fg(VAMP_MUTED)),
                 Span::styled("[v]", Style::default().fg(Color::Cyan)),
                 Span::styled(" Video | ", Style::default().fg(VAMP_MUTED)),
                 Span::styled("[a]", Style::default().fg(Color::Magenta)),
@@ -439,8 +666,11 @@ fn tui_loop(
                 Span::styled(" Cancel", Style::default().fg(VAMP_MUTED)),
             ]);
 
-            let footer_p = Paragraph::new(summary)
-                .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(VAMP_SLATE)));
+            let footer_p = Paragraph::new(summary).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(VAMP_SLATE)),
+            );
             f.render_widget(footer_p, chunks[4]);
         })?;
 
@@ -476,17 +706,32 @@ fn tui_loop(
                     is_searching = true;
                 }
                 KeyCode::Char('v') => {
-                    quick_filter = if quick_filter == QuickFilter::VideoOnly { QuickFilter::All } else { QuickFilter::VideoOnly };
+                    quick_filter = if quick_filter == QuickFilter::VideoOnly {
+                        QuickFilter::All
+                    } else {
+                        QuickFilter::VideoOnly
+                    };
                 }
                 KeyCode::Char('a') => {
-                    quick_filter = if quick_filter == QuickFilter::AudioOnly { QuickFilter::All } else { QuickFilter::AudioOnly };
+                    quick_filter = if quick_filter == QuickFilter::AudioOnly {
+                        QuickFilter::All
+                    } else {
+                        QuickFilter::AudioOnly
+                    };
                 }
                 KeyCode::Char('h') => {
-                    quick_filter = if quick_filter == QuickFilter::HDPlus { QuickFilter::All } else { QuickFilter::HDPlus };
+                    quick_filter = if quick_filter == QuickFilter::HDPlus {
+                        QuickFilter::All
+                    } else {
+                        QuickFilter::HDPlus
+                    };
                 }
                 KeyCode::Char('c') => {
                     quick_filter = QuickFilter::All;
                     query.clear();
+                }
+                KeyCode::Char('x') => {
+                    tags.clear();
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     if let Some(selected) = table_state.selected() {
@@ -503,49 +748,13 @@ fn tui_loop(
                     }
                 }
                 KeyCode::Char(' ') => {
-                    if let Some(selected) = table_state.selected() {
-                        if let Some(&orig_idx) = filtered_indices.get(selected) {
-                            if selected_indices.contains(&orig_idx) {
-                                selected_indices.remove(&orig_idx);
-                            } else {
-                                selected_indices.insert(orig_idx);
-                            }
-                        }
+                    if let Some(orig_idx) = focused_orig_idx {
+                        tags.toggle(orig_idx);
                     }
                 }
                 KeyCode::Enter => {
-                    if selected_indices.is_empty() {
-                        if let Some(selected) = table_state.selected() {
-                            if let Some(&orig_idx) = filtered_indices.get(selected) {
-                                let fmt = &formats[orig_idx];
-                                if fmt.is_video() && fmt.acodec.as_deref().unwrap_or("none") == "none" {
-                                    return Ok(Some(format!("{}+ba", fmt.format_id)));
-                                } else {
-                                    return Ok(Some(fmt.format_id.clone()));
-                                }
-                            }
-                        }
-                    } else {
-                        let mut sorted_tags: Vec<usize> = selected_indices.into_iter().collect();
-                        sorted_tags.sort();
-
-                        let has_audio = sorted_tags.iter().any(|&i| {
-                            let f = &formats[i];
-                            f.is_audio_only() || f.acodec.as_deref().unwrap_or("none") != "none"
-                        });
-                        let has_video = sorted_tags.iter().any(|&i| formats[i].is_video());
-
-                        let mut spec = sorted_tags
-                            .into_iter()
-                            .map(|i| formats[i].format_id.as_str())
-                            .collect::<Vec<_>>()
-                            .join("+");
-
-                        if has_video && !has_audio {
-                            spec.push_str("+ba");
-                        }
-
-                        return Ok(Some(spec));
+                    if !plan.jobs.is_empty() {
+                        return Ok(Some(plan.jobs));
                     }
                 }
                 _ => {}
@@ -598,12 +807,20 @@ fn playlist_tui_loop(
                 .split(f.area());
 
             let title = meta.title.as_deref().unwrap_or("YouTube Playlist");
-            let count = meta.playlist_count.map(|c| format!("{} videos", c)).unwrap_or_else(|| "Playlist".to_string());
+            let count = meta
+                .playlist_count
+                .map(|c| format!("{} videos", c))
+                .unwrap_or_else(|| "Playlist".to_string());
             let header_text = format!(" VampYTD Playlist — {} ({})", title, count);
 
             let header = Paragraph::new(Line::from(vec![
                 Span::styled(">>", Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)),
-                Span::styled(header_text, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    header_text,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]))
             .block(
                 Block::default()
@@ -617,15 +834,25 @@ fn playlist_tui_loop(
                 .iter()
                 .map(|(num, label, desc, _)| {
                     Row::new(vec![
-                        Span::styled(format!(" [{}]", num), Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)),
-                        Span::styled(*label, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!(" [{}]", num),
+                            Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            *label,
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(*desc, Style::default().fg(VAMP_MUTED)),
                     ])
                     .height(1)
                 })
                 .collect();
 
-            let col_header_style = Style::default().fg(VAMP_MIST).add_modifier(Modifier::BOLD);
+            let col_header_style = Style::default()
+                .fg(VAMP_MIST)
+                .add_modifier(Modifier::BOLD);
             let header_row = Row::new(vec![
                 Span::styled(" Key", col_header_style),
                 Span::styled("Preset", col_header_style),
@@ -659,16 +886,28 @@ fn playlist_tui_loop(
             f.render_stateful_widget(table, chunks[1], &mut table_state);
 
             let footer = Paragraph::new(Line::from(vec![
-                Span::styled(" [1-6]", Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [1-6]",
+                    Style::default().fg(VAMP_RED).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(" Quick select | ", Style::default().fg(VAMP_MUTED)),
                 Span::styled("[↑/↓/j/k]", Style::default().fg(Color::White)),
                 Span::styled(" Navigate | ", Style::default().fg(VAMP_MUTED)),
-                Span::styled("[Enter]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[Enter]",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(" Download | ", Style::default().fg(VAMP_MUTED)),
                 Span::styled("[Esc/q]", Style::default().fg(VAMP_MUTED)),
                 Span::styled(" Cancel", Style::default().fg(VAMP_MUTED)),
             ]))
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(VAMP_SLATE)));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(VAMP_SLATE)),
+            );
             f.render_widget(footer, chunks[2]);
         })?;
 
