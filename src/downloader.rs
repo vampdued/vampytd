@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
 
-use crate::colorizer::RunOutcome;
+use std::path::PathBuf;
+
+use crate::colorizer::{RunOutcome, RunResult};
 use crate::config::Config;
 use crate::deps::Dependencies;
 
@@ -62,6 +64,13 @@ pub enum DownloadScope<'a> {
 /// Seam for running `yt-dlp` subprocesses (production colorized runner vs. test recorder).
 pub trait CommandRunner {
     fn run(&mut self, args: &[String]) -> Result<RunOutcome>;
+
+    fn run_capture(&mut self, args: &[String]) -> Result<RunResult> {
+        Ok(RunResult {
+            outcome: self.run(args)?,
+            output_path: None,
+        })
+    }
 }
 
 /// Production adapter that invokes `yt-dlp` through the colorizer.
@@ -69,9 +78,13 @@ pub struct YtDlpColorizedRunner;
 
 impl CommandRunner for YtDlpColorizedRunner {
     fn run(&mut self, args: &[String]) -> Result<RunOutcome> {
+        Ok(self.run_capture(args)?.outcome)
+    }
+
+    fn run_capture(&mut self, args: &[String]) -> Result<RunResult> {
         let mut cmd = Command::new("yt-dlp");
         cmd.args(args);
-        crate::colorizer::execute_with_colorizer(cmd)
+        crate::colorizer::execute_with_colorizer_capture(cmd)
     }
 }
 
@@ -90,6 +103,7 @@ pub struct SeriesReport {
     pub succeeded: usize,
     pub failed: Vec<JobFailure>,
     pub interrupted: bool,
+    pub output_files: Vec<PathBuf>,
 }
 
 impl SeriesReport {
@@ -869,6 +883,7 @@ where
     let mut succeeded = 0usize;
     let mut failed = Vec::new();
     let mut interrupted = false;
+    let mut output_files = Vec::new();
 
     for (idx, job) in jobs.iter().enumerate() {
         let step = idx + 1;
@@ -883,25 +898,30 @@ where
             use_cookies,
         );
 
-        match runner.run(&args) {
-            Ok(RunOutcome::Completed) => {
-                succeeded += 1;
-            }
-            Ok(RunOutcome::Interrupted) => {
-                interrupted = true;
-                break;
-            }
-            Ok(RunOutcome::Failed(code)) => {
-                let reason = match code {
-                    Some(c) => format!("yt-dlp exited with status {}", c),
-                    None => "yt-dlp exited with an unknown error".to_string(),
-                };
-                failed.push(JobFailure {
-                    index: step,
-                    job: job.clone(),
-                    reason,
-                });
-            }
+        match runner.run_capture(&args) {
+            Ok(res) => match res.outcome {
+                RunOutcome::Completed => {
+                    succeeded += 1;
+                    if let Some(path) = res.output_path {
+                        output_files.push(path);
+                    }
+                }
+                RunOutcome::Interrupted => {
+                    interrupted = true;
+                    break;
+                }
+                RunOutcome::Failed(code) => {
+                    let reason = match code {
+                        Some(c) => format!("yt-dlp exited with status {}", c),
+                        None => "yt-dlp exited with an unknown error".to_string(),
+                    };
+                    failed.push(JobFailure {
+                        index: step,
+                        job: job.clone(),
+                        reason,
+                    });
+                }
+            },
             Err(e) => {
                 failed.push(JobFailure {
                     index: step,
@@ -917,6 +937,7 @@ where
         succeeded,
         failed,
         interrupted,
+        output_files,
     }
 }
 
@@ -941,6 +962,115 @@ where
         &mut runner,
         on_job_start,
     )
+}
+
+fn extract_bracket_tags(name_lower: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut rest = name_lower;
+    while let Some(start) = rest.find('[') {
+        let after_start = &rest[start..];
+        if let Some(end) = after_start.find(']') {
+            let tag = &after_start[..=end];
+            if tag.is_ascii() && tag.len() > 2 {
+                tags.push(tag.to_string());
+            }
+            rest = &after_start[end + 1..];
+        } else {
+            break;
+        }
+    }
+    tags
+}
+
+fn ascii_alnum_skeleton(name_lower: &str) -> String {
+    name_lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Resolves a `yt-dlp`-captured output path to the actual Unicode file on disk when Windows
+/// piped stdout encoding (`cp1252`) replaces emojis or smart quotes with spaces or `\u{FFFD}`.
+pub fn resolve_existing_output_path(
+    captured: &std::path::Path,
+    download_dir: &std::path::Path,
+    video_id: Option<&str>,
+) -> PathBuf {
+    if captured.exists() {
+        return captured.to_path_buf();
+    }
+
+    let search_dir = captured
+        .parent()
+        .filter(|p| p.is_dir())
+        .unwrap_or(download_dir);
+    let Ok(entries) = std::fs::read_dir(search_dir) else {
+        return captured.to_path_buf();
+    };
+
+    let Some(captured_name) = captured.file_name().map(|n| n.to_string_lossy().to_lowercase())
+    else {
+        return captured.to_path_buf();
+    };
+    let captured_ext = captured
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase());
+    let captured_tags = extract_bracket_tags(&captured_name);
+    let captured_skeleton = ascii_alnum_skeleton(&captured_name);
+    let id_tag = video_id
+        .map(|id| format!("[{}]", id.to_lowercase()))
+        .filter(|t| t.len() > 2);
+
+    let mut best: Option<((u8, usize, u8, std::time::SystemTime), PathBuf)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+
+        if let Some(ref ext) = captured_ext {
+            let cand_ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase());
+            if cand_ext.as_deref() != Some(ext.as_str()) {
+                continue;
+            }
+        }
+
+        let cand_name = entry.file_name().to_string_lossy().to_lowercase();
+        let id_match = u8::from(
+            id_tag
+                .as_ref()
+                .is_some_and(|tag| cand_name.contains(tag.as_str())),
+        );
+        let tag_matches = captured_tags
+            .iter()
+            .filter(|t| cand_name.contains(t.as_str()))
+            .count();
+        let skeleton_match = u8::from(
+            !captured_skeleton.is_empty() && ascii_alnum_skeleton(&cand_name) == captured_skeleton,
+        );
+
+        let plausible = id_match > 0
+            || (!captured_tags.is_empty() && tag_matches == captured_tags.len())
+            || (captured_tags.is_empty() && skeleton_match > 0);
+        if !plausible {
+            continue;
+        }
+
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let score = (id_match, tag_matches, skeleton_match, modified);
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, path));
+        }
+    }
+
+    best.map(|(_, p)| p)
+        .unwrap_or_else(|| captured.to_path_buf())
 }
 
 pub fn execute_playlist_download_with_runner<R: CommandRunner>(
@@ -1008,7 +1138,6 @@ pub fn update_ytdlp() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     struct FakeRunner {
         outcomes: Vec<Result<RunOutcome>>,
@@ -1465,5 +1594,36 @@ mod tests {
         assert!(report2.interrupted);
         assert_eq!(report2.succeeded, 0);
         assert!(report2.failed.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_existing_output_path_recovers_unicode_filename() {
+        let dir = std::env::temp_dir().join(format!(
+            "vampytd_resolve_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real_v1 = dir.join("Channel - Check Out？ 🤔 ｜ Sharvari’s [ux-A1LTigN4] [1080p] [137+251].mkv");
+        let real_v2 = dir.join("Channel - Check Out？ 🤔 ｜ Sharvari’s [ux-A1LTigN4] [1080p] [270+251].mkv");
+        std::fs::write(&real_v1, b"v1").unwrap();
+        std::fs::write(&real_v2, b"v2").unwrap();
+
+        let captured_lossy = dir.join(
+            "Channel - Check Out   Sharvari\u{FFFD}s [ux-A1LTigN4] [1080p] [270+251].mkv",
+        );
+
+        let resolved = resolve_existing_output_path(&captured_lossy, &dir, Some("ux-A1LTigN4"));
+        assert_eq!(resolved, real_v2);
+
+        // Quick-mode without video_id still resolves via matching bracket tags
+        let resolved_no_id = resolve_existing_output_path(&captured_lossy, &dir, None);
+        assert_eq!(resolved_no_id, real_v2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

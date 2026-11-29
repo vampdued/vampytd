@@ -10,6 +10,8 @@ $HostName = "com.vampytd.bridge"
 $InstallDir = Join-Path $env:LOCALAPPDATA "VampYTD"
 $ManifestPath = Join-Path $InstallDir "$HostName.json"
 $ExePath = Join-Path $InstallDir "vampytd.exe"
+$IconPngPath = Join-Path $InstallDir "app-icon.png"
+$IconIcoPath = Join-Path $InstallDir "favicon.ico"
 
 $BrowserRegKeys = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
@@ -33,6 +35,12 @@ if ($Uninstall) {
     if (Test-Path $aumidReg) {
         Remove-Item -Path $aumidReg -Recurse -Force -ErrorAction SilentlyContinue
         Write-Host "  Removed notification registry key: $aumidReg" -ForegroundColor DarkGray
+    }
+
+    $protoReg = "HKCU:\Software\Classes\vampytd"
+    if (Test-Path $protoReg) {
+        Remove-Item -Path $protoReg -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "  Removed protocol registry key: $protoReg" -ForegroundColor DarkGray
     }
 
     Write-Host "VampYTD has been successfully uninstalled." -ForegroundColor Green
@@ -126,14 +134,33 @@ foreach ($key in $BrowserRegKeys) {
     Write-Host "  Registered in: $key" -ForegroundColor DarkGray
 }
 
-# 5. Register AppUserModelId for Windows Notifications
+# 5. Register AppUserModelId for Windows Notifications (use image file for IconUri, not .exe)
 $aumidReg = "HKCU:\Software\Classes\AppUserModelId\VampYTD"
 if (-not (Test-Path $aumidReg)) {
     New-Item -Path $aumidReg -Force | Out-Null
 }
+$ResolvedIconUri = if (Test-Path $IconPngPath) {
+    $IconPngPath
+} elseif (Test-Path $IconIcoPath) {
+    $IconIcoPath
+} else {
+    $ExePath
+}
 Set-ItemProperty -Path $aumidReg -Name "DisplayName" -Value "VampYTD" -Force
-Set-ItemProperty -Path $aumidReg -Name "IconUri" -Value $ExePath -Force
-Write-Host "  Registered AppUserModelId for Windows Notifications: $aumidReg" -ForegroundColor Green
+Set-ItemProperty -Path $aumidReg -Name "IconUri" -Value $ResolvedIconUri -Force
+Write-Host "  Registered AppUserModelId for Windows Notifications: $aumidReg (IconUri=$ResolvedIconUri)" -ForegroundColor Green
+
+# 5b. Register vampytd:// URI Protocol Handler for stateless toast actions (Open/Reveal/Download)
+$protoReg = "HKCU:\Software\Classes\vampytd"
+$protoIconReg = "$protoReg\DefaultIcon"
+$protoCmdReg = "$protoReg\shell\open\command"
+New-Item -Path $protoCmdReg -Force | Out-Null
+New-Item -Path $protoIconReg -Force | Out-Null
+Set-ItemProperty -Path $protoReg -Name "(default)" -Value "URL:VampYTD Protocol" -Force
+Set-ItemProperty -Path $protoReg -Name "URL Protocol" -Value "" -Force
+Set-ItemProperty -Path $protoIconReg -Name "(default)" -Value "`"$ExePath`",0" -Force
+Set-ItemProperty -Path $protoCmdReg -Name "(default)" -Value "`"$ExePath`" protocol `"%1`"" -Force
+Write-Host "  Registered URI protocol handler: vampytd:// -> $ExePath" -ForegroundColor Green
 
 # 6. Add to User PATH if missing
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -153,4 +180,3 @@ if ($TargetExtPath) {
     Write-Host "  3. Click 'Load unpacked' and select:" -ForegroundColor DarkGray
     Write-Host "     $TargetExtPath" -ForegroundColor Yellow
 }
-

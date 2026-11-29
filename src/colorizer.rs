@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Typed exit classification for a subprocess run so callers can distinguish
 /// normal stream failures from user cancellation (`Ctrl+C`).
@@ -11,6 +12,30 @@ pub enum RunOutcome {
     Completed,
     Failed(Option<i32>),
     Interrupted,
+}
+
+/// Windows Terminal / ConEmu OSC 9;4 taskbar & tab progress states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc94State {
+    Hidden,
+    Normal(u8),
+    Error(u8),
+    Indeterminate,
+}
+
+/// Formats an `OSC 9;4` escape sequence supported by Windows Terminal (tab ring + taskbar bar).
+pub fn format_osc94(state: Osc94State) -> String {
+    match state {
+        Osc94State::Hidden => "\x1b]9;4;0;0\x07".to_string(),
+        Osc94State::Normal(pct) => format!("\x1b]9;4;1;{}\x07", pct.min(100)),
+        Osc94State::Error(pct) => format!("\x1b]9;4;2;{}\x07", pct.min(100)),
+        Osc94State::Indeterminate => "\x1b]9;4;3;0\x07".to_string(),
+    }
+}
+
+fn emit_osc94(state: Osc94State) {
+    print!("{}", format_osc94(state));
+    let _ = io::stdout().flush();
 }
 
 /// Windows `STATUS_CONTROL_C_EXIT` (`0xC000013A`) represented as signed `i32`.
@@ -44,7 +69,18 @@ pub fn classify_exit_status(status: ExitStatus) -> RunOutcome {
     classify_exit_code(status.code(), signal)
 }
 
-pub fn execute_with_colorizer(mut cmd: Command) -> Result<RunOutcome> {
+/// Result of running a colorized `yt-dlp` subprocess, including the last detected output file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    pub outcome: RunOutcome,
+    pub output_path: Option<PathBuf>,
+}
+
+pub fn execute_with_colorizer(cmd: Command) -> Result<RunOutcome> {
+    Ok(execute_with_colorizer_capture(cmd)?.outcome)
+}
+
+pub fn execute_with_colorizer_capture(mut cmd: Command) -> Result<RunResult> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // Force progress output from yt-dlp even when stdout is piped
@@ -55,12 +91,19 @@ pub fn execute_with_colorizer(mut cmd: Command) -> Result<RunOutcome> {
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
+    let last_osc = Arc::new(Mutex::new(None::<Osc94State>));
+    let captured_path = Arc::new(Mutex::new(None::<PathBuf>));
+
+    let out_osc = Arc::clone(&last_osc);
+    let out_path = Arc::clone(&captured_path);
     let out_thread = std::thread::spawn(move || {
-        process_stream(stdout);
+        process_stream(stdout, out_osc, out_path);
     });
 
+    let err_osc = Arc::clone(&last_osc);
+    let err_path = Arc::clone(&captured_path);
     let err_thread = std::thread::spawn(move || {
-        process_stream(stderr);
+        process_stream(stderr, err_osc, err_path);
     });
 
     let _ = out_thread.join();
@@ -70,10 +113,24 @@ pub fn execute_with_colorizer(mut cmd: Command) -> Result<RunOutcome> {
         .wait()
         .context("Failed to wait on yt-dlp child process")?;
     let outcome = classify_exit_status(status);
-    if outcome == RunOutcome::Completed {
-        println!("\n\x1b[32;1m✔ Download complete\x1b[0m\n");
+    match outcome {
+        RunOutcome::Completed => {
+            emit_osc94(Osc94State::Hidden);
+            println!("\n\x1b[32;1m✔ Download complete\x1b[0m\n");
+        }
+        RunOutcome::Interrupted => {
+            emit_osc94(Osc94State::Hidden);
+        }
+        RunOutcome::Failed(_) => {
+            emit_osc94(Osc94State::Error(100));
+        }
     }
-    Ok(outcome)
+
+    let output_path = captured_path.lock().ok().and_then(|g| g.clone());
+    Ok(RunResult {
+        outcome,
+        output_path,
+    })
 }
 
 fn progress_regex() -> &'static Option<Regex> {
@@ -93,7 +150,99 @@ fn aria2_regex() -> &'static Option<Regex> {
     })
 }
 
-fn process_stream<R: Read>(mut reader: R) {
+/// Extracts an integer percentage (`0..=100`) from a `yt-dlp` or `aria2c` progress line.
+pub fn extract_progress_pct(line: &str) -> Option<u8> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("[#") && (trimmed.contains("CN:") || trimmed.contains("DL:")) {
+        if let Some(ref re) = aria2_regex() {
+            if let Some(caps) = re.captures(trimmed) {
+                if let Some(pct_match) = caps.get(3) {
+                    let digits = pct_match.as_str().trim_end_matches(&['%', ')'][..]);
+                    if let Ok(val) = digits.parse::<f64>() {
+                        return Some(val.round().clamp(0.0, 100.0) as u8);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    if trimmed.starts_with("[download]") && trimmed.contains('%') {
+        if let Some(ref re) = progress_regex() {
+            if let Some(caps) = re.captures(trimmed) {
+                if let Some(pct_match) = caps.get(1) {
+                    let digits = pct_match.as_str().trim_end_matches('%');
+                    if let Ok(val) = digits.parse::<f64>() {
+                        return Some(val.round().clamp(0.0, 100.0) as u8);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extracts a downloaded or merged output file path from `yt-dlp` stdout milestones.
+pub fn extract_output_path(line: &str) -> Option<PathBuf> {
+    let trimmed = line.trim();
+
+    if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into \"") {
+        if let Some(path) = rest.strip_suffix('"') {
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("[VideoRemuxer] Remuxing video from ") {
+        if let Some((_, dest_part)) = rest.split_once("; Destination: ") {
+            let clean = dest_part.trim();
+            if !clean.is_empty() {
+                return Some(PathBuf::from(clean));
+            }
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("[download] Destination: ") {
+        let clean = rest.trim();
+        if !clean.is_empty() {
+            return Some(PathBuf::from(clean));
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("[download] ") {
+        if let Some(path) = rest.strip_suffix(" has already been downloaded") {
+            let clean = path.trim();
+            if !clean.is_empty() {
+                return Some(PathBuf::from(clean));
+            }
+        }
+    }
+
+    None
+}
+
+fn detect_osc94_state(line: &str) -> Option<Osc94State> {
+    if let Some(pct) = extract_progress_pct(line) {
+        return Some(Osc94State::Normal(pct));
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with("[Merger]")
+        || trimmed.starts_with("[VideoRemuxer]")
+        || trimmed.starts_with("[ThumbnailsConvertor]")
+        || trimmed.starts_with("[Metadata]")
+    {
+        return Some(Osc94State::Indeterminate);
+    }
+    None
+}
+
+fn process_stream<R: Read>(
+    mut reader: R,
+    last_osc: Arc<Mutex<Option<Osc94State>>>,
+    captured_path: Arc<Mutex<Option<PathBuf>>>,
+) {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
 
@@ -102,7 +251,7 @@ fn process_stream<R: Read>(mut reader: R) {
             Ok(0) => {
                 if !buf.is_empty() {
                     let line = String::from_utf8_lossy(&buf);
-                    emit_line(&line, b'\n');
+                    handle_line(&line, b'\n', &last_osc, &captured_path);
                 }
                 break;
             }
@@ -110,7 +259,7 @@ fn process_stream<R: Read>(mut reader: R) {
                 let b = byte[0];
                 if b == b'\r' || b == b'\n' {
                     let line = String::from_utf8_lossy(&buf);
-                    emit_line(&line, b);
+                    handle_line(&line, b, &last_osc, &captured_path);
                     buf.clear();
                 } else {
                     buf.push(b);
@@ -119,6 +268,30 @@ fn process_stream<R: Read>(mut reader: R) {
             Err(_) => break,
         }
     }
+}
+
+fn handle_line(
+    line: &str,
+    delimiter: u8,
+    last_osc: &Arc<Mutex<Option<Osc94State>>>,
+    captured_path: &Arc<Mutex<Option<PathBuf>>>,
+) {
+    if let Some(path) = extract_output_path(line) {
+        if let Ok(mut guard) = captured_path.lock() {
+            *guard = Some(path);
+        }
+    }
+
+    if let Some(next_state) = detect_osc94_state(line) {
+        if let Ok(mut guard) = last_osc.lock() {
+            if *guard != Some(next_state) {
+                *guard = Some(next_state);
+                emit_osc94(next_state);
+            }
+        }
+    }
+
+    emit_line(line, delimiter);
 }
 
 /// Pure line formatter: returns `None` for empty or noise-filtered lines,
@@ -255,6 +428,44 @@ mod tests {
             RunOutcome::Interrupted
         );
         assert_eq!(classify_exit_code(None, Some(2)), RunOutcome::Interrupted);
+    }
+
+    #[test]
+    fn test_osc94_formatting_and_progress_extraction() {
+        assert_eq!(format_osc94(Osc94State::Hidden), "\x1b]9;4;0;0\x07");
+        assert_eq!(format_osc94(Osc94State::Normal(42)), "\x1b]9;4;1;42\x07");
+        assert_eq!(format_osc94(Osc94State::Normal(140)), "\x1b]9;4;1;100\x07");
+        assert_eq!(format_osc94(Osc94State::Error(100)), "\x1b]9;4;2;100\x07");
+        assert_eq!(format_osc94(Osc94State::Indeterminate), "\x1b]9;4;3;0\x07");
+
+        assert_eq!(
+            extract_progress_pct("[download]  42.6% of 83.20MiB at 12.40MiB/s ETA 00:04"),
+            Some(43)
+        );
+        assert_eq!(
+            extract_progress_pct("[#1a2b3c 12MiB/24MiB(50%) CN:8 DL:4.2MiB ETA:3s]"),
+            Some(50)
+        );
+        assert_eq!(
+            detect_osc94_state("[Merger] Merging formats into \"video.mkv\""),
+            Some(Osc94State::Indeterminate)
+        );
+    }
+
+    #[test]
+    fn test_extract_output_path() {
+        assert_eq!(
+            extract_output_path("[Merger] Merging formats into \"C:\\Users\\me\\Downloads\\VampYTD\\clip.mkv\""),
+            Some(PathBuf::from("C:\\Users\\me\\Downloads\\VampYTD\\clip.mkv"))
+        );
+        assert_eq!(
+            extract_output_path("[download] Destination: C:\\Users\\me\\Downloads\\VampYTD\\song.opus"),
+            Some(PathBuf::from("C:\\Users\\me\\Downloads\\VampYTD\\song.opus"))
+        );
+        assert_eq!(
+            extract_output_path("[download] C:\\Users\\me\\Downloads\\VampYTD\\clip.mkv has already been downloaded"),
+            Some(PathBuf::from("C:\\Users\\me\\Downloads\\VampYTD\\clip.mkv"))
+        );
     }
 
     #[test]

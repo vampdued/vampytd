@@ -14,6 +14,7 @@ mod tui;
 
 use crate::colorizer::RunOutcome;
 use crate::downloader::{DownloadJob, SeriesReport};
+use crate::notify::DownloadNotification;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -73,6 +74,11 @@ enum Commands {
         #[command(subcommand)]
         action: CookieCommands,
     },
+    /// Handle stateless vampytd:// Windows URI protocol activations (e.g. from notification buttons)
+    Protocol {
+        /// Full vampytd:// URI passed by Windows Shell
+        uri: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -95,6 +101,120 @@ pub enum CookieCommands {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProtocolAction {
+    Reveal(PathBuf),
+    Open(PathBuf),
+    Download(String),
+}
+
+fn parse_protocol_action(uri: &str) -> Option<ProtocolAction> {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_lowercase();
+    let rest = if lower.starts_with("vampytd://") {
+        &trimmed["vampytd://".len()..]
+    } else {
+        return None;
+    };
+
+    let (verb_raw, query) = rest.split_once('?')?;
+    let verb = verb_raw.trim_end_matches('/').to_lowercase();
+
+    let mut path_val: Option<String> = None;
+    let mut url_val: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k.to_lowercase().as_str() {
+                "path" => path_val = Some(notify::percent_decode(v)),
+                "url" => url_val = Some(notify::percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+
+    match verb.as_str() {
+        "reveal" => path_val
+            .filter(|p| !p.is_empty())
+            .map(|p| ProtocolAction::Reveal(PathBuf::from(p))),
+        "open" => path_val
+            .filter(|p| !p.is_empty())
+            .map(|p| ProtocolAction::Open(PathBuf::from(p))),
+        "download" => url_val
+            .filter(|u| !u.is_empty())
+            .map(ProtocolAction::Download),
+        _ => None,
+    }
+}
+
+fn handle_protocol_uri(uri: &str) -> Result<()> {
+    let Some(action) = parse_protocol_action(uri) else {
+        anyhow::bail!("Unrecognized vampytd:// protocol URI: {}", uri);
+    };
+
+    match action {
+        ProtocolAction::Reveal(path) => {
+            #[cfg(target_os = "windows")]
+            {
+                let mut cmd = std::process::Command::new("explorer.exe");
+                if path.is_file() {
+                    cmd.arg(format!("/select,{}", path.display()));
+                } else if path.exists() {
+                    cmd.arg(&path);
+                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                    cmd.arg(parent);
+                } else {
+                    cmd.arg(&path);
+                }
+                let _ = cmd.spawn();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let target = if path.is_file() {
+                    path.parent().unwrap_or(&path)
+                } else {
+                    path.as_path()
+                };
+                println!("Reveal: {}", target.display());
+            }
+            Ok(())
+        }
+        ProtocolAction::Open(path) => {
+            #[cfg(target_os = "windows")]
+            {
+                let mut cmd = std::process::Command::new("explorer.exe");
+                if path.exists() {
+                    cmd.arg(&path);
+                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                    cmd.arg(parent);
+                } else {
+                    cmd.arg(&path);
+                }
+                let _ = cmd.spawn();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                println!("Open: {}", path.display());
+            }
+            Ok(())
+        }
+        ProtocolAction::Download(url) => {
+            let cli = Cli {
+                command: None,
+                url: Some(url),
+                mode: "interactive".to_string(),
+                codec: "auto".to_string(),
+                cookies: false,
+                no_cookies: false,
+                playlist: false,
+                no_playlist: false,
+                items: None,
+                format: None,
+            };
+            run_cli(cli)
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Chrome launches native messaging hosts with `chrome-extension://<id>/` as the first argument
     let raw_args: Vec<String> = std::env::args().collect();
@@ -108,6 +228,7 @@ fn main() -> Result<()> {
         Some(Commands::Bridge) => return bridge::run_bridge(),
         Some(Commands::Update) => return downloader::update_ytdlp(),
         Some(Commands::Cookies { action }) => return handle_cookies_cli(action),
+        Some(Commands::Protocol { uri }) => return handle_protocol_uri(&uri),
         None => {}
     }
 
@@ -282,6 +403,7 @@ fn print_series_summary(report: &SeriesReport) {
 
 fn run_video_series(
     url: &str,
+    video_id: Option<&str>,
     title: Option<&str>,
     uploader: Option<&str>,
     jobs: &[DownloadJob],
@@ -326,30 +448,67 @@ fn run_video_series(
         std::process::exit(130);
     }
 
+    let single_output_file = if report.total == 1 {
+        report
+            .output_files
+            .first()
+            .map(|p| downloader::resolve_existing_output_path(p, &config.download_dir, video_id))
+    } else {
+        None
+    };
+    let toast_tag = video_id.map(str::to_string);
+
     if report.total > 1 {
         print_series_summary(&report);
-        if report.all_succeeded() {
-            notify::send_notification(
-                "Series download complete",
-                &format!(
+        let (summary_title, summary_body) = if report.all_succeeded() {
+            (
+                "Series download complete".to_string(),
+                format!(
                     "{}/{} versions saved — {}",
                     report.succeeded, report.total, notif_target
                 ),
-            );
+            )
         } else {
-            notify::send_notification(
-                "Series download finished with errors",
-                &format!(
+            (
+                "Series download finished with errors".to_string(),
+                format!(
                     "{}/{} succeeded, {} failed — {}",
                     report.succeeded,
                     report.total,
                     report.failed.len(),
                     notif_target
                 ),
-            );
-        }
+            )
+        };
+        notify::send_download_notification(&DownloadNotification {
+            title: summary_title,
+            body: summary_body,
+            download_dir: Some(config.download_dir.clone()),
+            output_file: None,
+            hero_image: None,
+            tag: toast_tag,
+            is_error: report.has_failures(),
+        });
     } else if report.all_succeeded() {
-        notify::send_notification("Download complete", &notif_target);
+        notify::send_download_notification(&DownloadNotification {
+            title: "Download complete".to_string(),
+            body: notif_target,
+            download_dir: Some(config.download_dir.clone()),
+            output_file: single_output_file,
+            hero_image: None,
+            tag: toast_tag,
+            is_error: false,
+        });
+    } else if report.has_failures() {
+        notify::send_download_notification(&DownloadNotification {
+            title: "Download failed".to_string(),
+            body: notif_target,
+            download_dir: Some(config.download_dir.clone()),
+            output_file: None,
+            hero_image: None,
+            tag: toast_tag,
+            is_error: true,
+        });
     }
 
     if report.has_failures() {
@@ -458,13 +617,30 @@ fn run_cli(cli: Cli) -> Result<()> {
             use_cookies,
         )? {
             RunOutcome::Completed => {
-                notify::send_notification("Playlist download complete", &title);
+                notify::send_download_notification(&DownloadNotification {
+                    title: "Playlist download complete".to_string(),
+                    body: title,
+                    download_dir: Some(config.download_dir.clone()),
+                    output_file: None,
+                    hero_image: None,
+                    tag: Some("playlist".to_string()),
+                    is_error: false,
+                });
             }
             RunOutcome::Interrupted => {
                 println!("\n\x1b[33;1m>> Playlist download interrupted.\x1b[0m\n");
                 std::process::exit(130);
             }
             RunOutcome::Failed(code) => {
+                notify::send_download_notification(&DownloadNotification {
+                    title: "Playlist download failed".to_string(),
+                    body: title,
+                    download_dir: Some(config.download_dir.clone()),
+                    output_file: None,
+                    hero_image: None,
+                    tag: Some("playlist".to_string()),
+                    is_error: true,
+                });
                 anyhow::bail!("yt-dlp playlist download failed (exit status: {:?})", code);
             }
         }
@@ -476,6 +652,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         if let Some(jobs) = tui::run_format_picker(&meta)? {
             run_video_series(
                 &url,
+                Some(&meta.id),
                 Some(&meta.title),
                 meta.uploader.as_deref(),
                 &jobs,
@@ -488,8 +665,44 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
     } else {
         let jobs = downloader::resolve_cli_jobs(&cli.mode, &cli.codec, cli.format.as_deref());
-        run_video_series(&url, None, None, &jobs, &deps, &config, use_cookies)?;
+        run_video_series(&url, None, None, None, &jobs, &deps, &config, use_cookies)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_protocol_action_reveal_open_download() {
+        let reveal = parse_protocol_action(
+            "vampytd://reveal?path=C%3A%5CUsers%5Cme%5CDownloads%5CVampYTD%5Cclip.mkv",
+        );
+        assert_eq!(
+            reveal,
+            Some(ProtocolAction::Reveal(PathBuf::from(
+                "C:\\Users\\me\\Downloads\\VampYTD\\clip.mkv"
+            )))
+        );
+
+        let open = parse_protocol_action("vampytd://open/?path=C%3A%5CDownloads");
+        assert_eq!(
+            open,
+            Some(ProtocolAction::Open(PathBuf::from("C:\\Downloads")))
+        );
+
+        let dl = parse_protocol_action(
+            "vampytd://download?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ",
+        );
+        assert_eq!(
+            dl,
+            Some(ProtocolAction::Download(
+                "https://youtu.be/dQw4w9WgXcQ".to_string()
+            ))
+        );
+
+        assert_eq!(parse_protocol_action("https://example.com"), None);
+    }
 }
