@@ -9,6 +9,7 @@ mod cookies;
 mod deps;
 mod downloader;
 mod notify;
+mod protocol;
 mod selection;
 mod tui;
 
@@ -101,103 +102,13 @@ pub enum CookieCommands {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProtocolAction {
-    Reveal(PathBuf),
-    Open(PathBuf),
-    Download(String),
-}
-
-fn parse_protocol_action(uri: &str) -> Option<ProtocolAction> {
-    let trimmed = uri.trim();
-    let lower = trimmed.to_lowercase();
-    let rest = if lower.starts_with("vampytd://") {
-        &trimmed["vampytd://".len()..]
-    } else {
-        return None;
-    };
-
-    let (verb_raw, query) = rest.split_once('?')?;
-    let verb = verb_raw.trim_end_matches('/').to_lowercase();
-
-    let mut path_val: Option<String> = None;
-    let mut url_val: Option<String> = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k.to_lowercase().as_str() {
-                "path" => path_val = Some(notify::percent_decode(v)),
-                "url" => url_val = Some(notify::percent_decode(v)),
-                _ => {}
-            }
-        }
-    }
-
-    match verb.as_str() {
-        "reveal" => path_val
-            .filter(|p| !p.is_empty())
-            .map(|p| ProtocolAction::Reveal(PathBuf::from(p))),
-        "open" => path_val
-            .filter(|p| !p.is_empty())
-            .map(|p| ProtocolAction::Open(PathBuf::from(p))),
-        "download" => url_val
-            .filter(|u| !u.is_empty())
-            .map(ProtocolAction::Download),
-        _ => None,
-    }
-}
-
 fn handle_protocol_uri(uri: &str) -> Result<()> {
-    let Some(action) = parse_protocol_action(uri) else {
+    let Some(action) = protocol::parse_protocol_action(uri) else {
         anyhow::bail!("Unrecognized vampytd:// protocol URI: {}", uri);
     };
 
     match action {
-        ProtocolAction::Reveal(path) => {
-            #[cfg(target_os = "windows")]
-            {
-                let mut cmd = std::process::Command::new("explorer.exe");
-                if path.is_file() {
-                    cmd.arg(format!("/select,{}", path.display()));
-                } else if path.exists() {
-                    cmd.arg(&path);
-                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
-                    cmd.arg(parent);
-                } else {
-                    cmd.arg(&path);
-                }
-                let _ = cmd.spawn();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let target = if path.is_file() {
-                    path.parent().unwrap_or(&path)
-                } else {
-                    path.as_path()
-                };
-                println!("Reveal: {}", target.display());
-            }
-            Ok(())
-        }
-        ProtocolAction::Open(path) => {
-            #[cfg(target_os = "windows")]
-            {
-                let mut cmd = std::process::Command::new("explorer.exe");
-                if path.exists() {
-                    cmd.arg(&path);
-                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
-                    cmd.arg(parent);
-                } else {
-                    cmd.arg(&path);
-                }
-                let _ = cmd.spawn();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                println!("Open: {}", path.display());
-            }
-            Ok(())
-        }
-        ProtocolAction::Download(url) => {
+        protocol::ProtocolAction::Download(url) => {
             let cli = Cli {
                 command: None,
                 url: Some(url),
@@ -211,6 +122,10 @@ fn handle_protocol_uri(uri: &str) -> Result<()> {
                 format: None,
             };
             run_cli(cli)
+        }
+        other => {
+            protocol::execute_shell_action(&other);
+            Ok(())
         }
     }
 }
@@ -669,40 +584,4 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_protocol_action_reveal_open_download() {
-        let reveal = parse_protocol_action(
-            "vampytd://reveal?path=C%3A%5CUsers%5Cme%5CDownloads%5CVampYTD%5Cclip.mkv",
-        );
-        assert_eq!(
-            reveal,
-            Some(ProtocolAction::Reveal(PathBuf::from(
-                "C:\\Users\\me\\Downloads\\VampYTD\\clip.mkv"
-            )))
-        );
-
-        let open = parse_protocol_action("vampytd://open/?path=C%3A%5CDownloads");
-        assert_eq!(
-            open,
-            Some(ProtocolAction::Open(PathBuf::from("C:\\Downloads")))
-        );
-
-        let dl = parse_protocol_action(
-            "vampytd://download?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ",
-        );
-        assert_eq!(
-            dl,
-            Some(ProtocolAction::Download(
-                "https://youtu.be/dQw4w9WgXcQ".to_string()
-            ))
-        );
-
-        assert_eq!(parse_protocol_action("https://example.com"), None);
-    }
 }

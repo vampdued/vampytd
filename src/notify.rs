@@ -105,27 +105,6 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
-/// Percent-decodes a query parameter from a `vampytd://` protocol URI.
-pub fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Converts a local filesystem path into a valid `file:///` URI for Windows protocol activation.
 pub fn path_to_file_uri(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -241,103 +220,42 @@ pub fn build_windows_toast_xml(notif: &DownloadNotification, app_logo: Option<&P
     )
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+#[cfg(target_os = "windows")]
+fn sanitize_toast_tag(tag: &str) -> String {
+    tag.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect()
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn encode_utf16le_base64(text: &str) -> String {
-    let mut bytes = Vec::with_capacity(text.len() * 2);
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    encode_base64(&bytes)
-}
+#[cfg(target_os = "windows")]
+fn parse_winrt_toast_xml(xml: &str) -> anyhow::Result<windows::Data::Xml::Dom::XmlDocument> {
+    use windows::{core::HSTRING, Data::Xml::Dom::XmlDocument};
 
-#[cfg(any(target_os = "windows", test))]
-pub fn build_windows_toast_powershell_script(xml: &str, tag: Option<&str>) -> String {
-    // Base64-encode the XML payload so Unicode smart quotes (‘, ’, ‚, ‛) and other
-    // PowerShell-significant characters inside titles/paths can never break script parsing.
-    let xml_b64 = encode_base64(xml.as_bytes());
-    let tag_snippet = match tag {
-        Some(t) => {
-            let safe_tag: String = t
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(16)
-                .collect();
-            if safe_tag.is_empty() {
-                String::new()
-            } else {
-                format!("$toast.Tag = '{}'; $toast.Group = 'vampytd';", safe_tag)
-            }
-        }
-        None => "$toast.Group = 'vampytd';".to_string(),
-    };
-
-    format!(
-        "$ErrorActionPreference = 'Stop'; \
-         [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-         [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
-         $xmlStr = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{xml_b64}')); \
-         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-         $xml.LoadXml($xmlStr); \
-         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-         {tag_snippet} \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('VampYTD').Show($toast);"
-    )
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+    Ok(doc)
 }
 
 #[cfg(target_os = "windows")]
 fn show_windows_toast_xml(xml: &str, tag: Option<&str>) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use windows::{
+        core::{h, HSTRING},
+        UI::Notifications::{ToastNotification, ToastNotificationManager},
+    };
 
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    let script = build_windows_toast_powershell_script(xml, tag);
-    let encoded = encode_utf16le_base64(&script);
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()?;
-
-    if !status.success() {
-        anyhow::bail!("PowerShell WinRT toast failed with status {}", status);
+    let doc = parse_winrt_toast_xml(xml)?;
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    toast.SetGroup(h!("vampytd"))?;
+    if let Some(t) = tag {
+        let safe_tag = sanitize_toast_tag(t);
+        if !safe_tag.is_empty() {
+            toast.SetTag(&HSTRING::from(safe_tag))?;
+        }
     }
+
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(h!("VampYTD"))?;
+    notifier.Show(&toast)?;
     Ok(())
 }
 
@@ -359,7 +277,7 @@ mod tests {
         let enc = percent_encode(orig);
         assert!(!enc.contains(' '));
         assert!(!enc.contains('&'));
-        assert_eq!(percent_decode(&enc), orig);
+        assert_eq!(crate::protocol::percent_decode(&enc), orig);
     }
 
     #[test]
@@ -410,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn test_powershell_script_isolates_smart_quotes_and_emojis() {
+    fn test_toast_xml_handles_smart_quotes_and_emojis() {
         let notif = DownloadNotification {
             title: "Download complete".to_string(),
             body: "Check In or Check Out? 🧐 | Sharvari’s ‘Ultimate’ 'Challenge'!".to_string(),
@@ -423,16 +341,13 @@ mod tests {
             is_error: false,
         };
         let xml = build_windows_toast_xml(&notif, Some(Path::new("C:\\App\\app-icon.png")));
-        let script = build_windows_toast_powershell_script(&xml, notif.tag.as_deref());
+        assert!(xml.contains("Sharvari’s ‘Ultimate’ &apos;Challenge&apos;!"));
+        assert!(xml.contains("vampytd://open?path="));
+        assert!(xml.contains("vampytd://reveal?path="));
 
-        // Raw Unicode smart quotes or unescaped XML must not appear inline in the script
-        assert!(!script.contains('’'));
-        assert!(!script.contains('‘'));
-        assert!(!script.contains("Sharvari"));
-        assert!(script.contains("FromBase64String('"));
-        assert!(script.contains("$toast.Tag = 'ux-A1LTigN4';"));
-
-        let expected_b64 = encode_base64(xml.as_bytes());
-        assert!(script.contains(&expected_b64));
+        #[cfg(target_os = "windows")]
+        {
+            parse_winrt_toast_xml(&xml).expect("WinRT XmlDocument should parse toast XML");
+        }
     }
 }

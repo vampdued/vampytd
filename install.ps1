@@ -10,6 +10,8 @@ $HostName = "com.vampytd.bridge"
 $InstallDir = Join-Path $env:LOCALAPPDATA "VampYTD"
 $ManifestPath = Join-Path $InstallDir "$HostName.json"
 $ExePath = Join-Path $InstallDir "vampytd.exe"
+$AliasExePath = Join-Path $InstallDir "vdl.exe"
+$ProtoExePath = Join-Path $InstallDir "vampytd-protocol.exe"
 $IconPngPath = Join-Path $InstallDir "app-icon.png"
 $IconIcoPath = Join-Path $InstallDir "favicon.ico"
 
@@ -43,6 +45,16 @@ if ($Uninstall) {
         Write-Host "  Removed protocol registry key: $protoReg" -ForegroundColor DarkGray
     }
 
+    if (Test-Path $AliasExePath) {
+        Remove-Item -Path $AliasExePath -Force -ErrorAction SilentlyContinue
+        Write-Host "  Removed CLI alias: $AliasExePath" -ForegroundColor DarkGray
+    }
+
+    if (Test-Path $ProtoExePath) {
+        Remove-Item -Path $ProtoExePath -Force -ErrorAction SilentlyContinue
+        Write-Host "  Removed protocol helper: $ProtoExePath" -ForegroundColor DarkGray
+    }
+
     Write-Host "VampYTD has been successfully uninstalled." -ForegroundColor Green
     exit 0
 }
@@ -51,13 +63,17 @@ Write-Host "==> Installing VampYTD (Rust Unified Binary)..." -ForegroundColor Cy
 
 $LocalExe = Join-Path $PSScriptRoot "vampytd.exe"
 $TargetExe = Join-Path $PSScriptRoot "target\release\vampytd.exe"
+$LocalProtoExe = Join-Path $PSScriptRoot "vampytd-protocol.exe"
+$TargetProtoExe = Join-Path $PSScriptRoot "target\release\vampytd-protocol.exe"
 
 # If pre-built vampytd.exe is present (release package), skip cargo build automatically
 $isPrebuilt = Test-Path $LocalExe
 if ($isPrebuilt) {
     $BuiltExe = $LocalExe
+    $BuiltProtoExe = $LocalProtoExe
 } else {
     $BuiltExe = $TargetExe
+    $BuiltProtoExe = $TargetProtoExe
 }
 
 # 1. Build release binary if not skipped and not prebuilt
@@ -93,6 +109,23 @@ if (-not (Test-Path $InstallDir)) {
 
 Copy-Item -Path $BuiltExe -Destination $ExePath -Force
 Write-Host "  Copied binary to: $ExePath" -ForegroundColor Green
+
+# 2a. Create short `vdl` CLI alias (hardlink) alongside vampytd.exe
+if (Test-Path $AliasExePath) {
+    Remove-Item -Path $AliasExePath -Force
+}
+try {
+    New-Item -ItemType HardLink -Path $AliasExePath -Target $ExePath -ErrorAction Stop | Out-Null
+    Write-Host "  Created CLI alias (hardlink): $AliasExePath -> $ExePath" -ForegroundColor Green
+} catch {
+    Copy-Item -Path $ExePath -Destination $AliasExePath -Force
+    Write-Host "  Created CLI alias (copy): $AliasExePath" -ForegroundColor Green
+}
+
+if (Test-Path $BuiltProtoExe) {
+    Copy-Item -Path $BuiltProtoExe -Destination $ProtoExePath -Force
+    Write-Host "  Copied GUI protocol helper to: $ProtoExePath" -ForegroundColor Green
+}
 
 # 2b. Deploy extension to LOCALAPPDATA for permanent hosting
 $SourceExtDir = Join-Path $PSScriptRoot "extension"
@@ -154,19 +187,40 @@ Write-Host "  Registered AppUserModelId for Windows Notifications: $aumidReg (Ic
 $protoReg = "HKCU:\Software\Classes\vampytd"
 $protoIconReg = "$protoReg\DefaultIcon"
 $protoCmdReg = "$protoReg\shell\open\command"
+$ProtocolHandlerCmd = if (Test-Path $ProtoExePath) {
+    "`"$ProtoExePath`" `"%1`""
+} else {
+    "`"$ExePath`" protocol `"%1`""
+}
 New-Item -Path $protoCmdReg -Force | Out-Null
 New-Item -Path $protoIconReg -Force | Out-Null
 Set-ItemProperty -Path $protoReg -Name "(default)" -Value "URL:VampYTD Protocol" -Force
 Set-ItemProperty -Path $protoReg -Name "URL Protocol" -Value "" -Force
 Set-ItemProperty -Path $protoIconReg -Name "(default)" -Value "`"$ExePath`",0" -Force
-Set-ItemProperty -Path $protoCmdReg -Name "(default)" -Value "`"$ExePath`" protocol `"%1`"" -Force
-Write-Host "  Registered URI protocol handler: vampytd:// -> $ExePath" -ForegroundColor Green
+Set-ItemProperty -Path $protoCmdReg -Name "(default)" -Value $ProtocolHandlerCmd -Force
+Write-Host "  Registered URI protocol handler: vampytd:// -> $ProtocolHandlerCmd" -ForegroundColor Green
 
 # 6. Add to User PATH if missing
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$InstallDir*") {
     [Environment]::SetEnvironmentVariable("Path", "$userPath;$InstallDir", "User")
     Write-Host "  Added $InstallDir to User PATH." -ForegroundColor Green
+}
+
+# 7. Add Windows Defender exclusion for $InstallDir if elevated (unsigned Rust binary protection)
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+if ($isAdmin) {
+    try {
+        Add-MpPreference -ExclusionPath $InstallDir -ErrorAction Stop
+        Write-Host "  Added Windows Defender folder exclusion: $InstallDir" -ForegroundColor Green
+    } catch {
+        Write-Host "  Note: Could not update Windows Defender exclusion ($($_.Exception.Message))." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  Tip: To prevent Defender false positives on unsigned builds, run in an elevated PowerShell:" -ForegroundColor DarkGray
+    Write-Host "       Add-MpPreference -ExclusionPath `"$InstallDir`"" -ForegroundColor DarkGray
 }
 
 Write-Host "==> VampYTD installation complete! Restart your browser to connect." -ForegroundColor Green

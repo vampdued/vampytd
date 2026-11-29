@@ -23,7 +23,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Run Cargo Check
-        run: cargo check --verbose
+        run: cargo check --all-targets --verbose
 
       - name: Run Test Suite
         run: cargo test --verbose

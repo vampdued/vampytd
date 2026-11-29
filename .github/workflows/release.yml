@@ -66,8 +66,10 @@ jobs:
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null
 
           Copy-Item "target\release\vampytd.exe" -Destination "$stagingDir\vampytd.exe" -Force
+          Copy-Item "target\release\vampytd-protocol.exe" -Destination "$stagingDir\vampytd-protocol.exe" -Force
           Copy-Item "install.ps1" -Destination "$stagingDir\install.ps1" -Force
           Copy-Item "README.md" -Destination "$stagingDir\README.md" -Force
+          Copy-Item "LICENSE" -Destination "$stagingDir\LICENSE" -Force
           Copy-Item "extension" -Destination "$stagingDir\extension" -Recurse -Force
           Copy-Item "assets" -Destination "$stagingDir\assets" -Recurse -Force
 

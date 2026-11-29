@@ -76,10 +76,6 @@ pub struct RunResult {
     pub output_path: Option<PathBuf>,
 }
 
-pub fn execute_with_colorizer(cmd: Command) -> Result<RunOutcome> {
-    Ok(execute_with_colorizer_capture(cmd)?.outcome)
-}
-
 pub fn execute_with_colorizer_capture(mut cmd: Command) -> Result<RunResult> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
