@@ -69,6 +69,7 @@ pub trait CommandRunner {
         Ok(RunResult {
             outcome: self.run(args)?,
             output_path: None,
+            subtitle_error: false,
         })
     }
 }
@@ -720,6 +721,19 @@ pub fn build_ytdlp_args(
     config: &Config,
     use_cookies: bool,
 ) -> Vec<String> {
+    build_ytdlp_args_with_options(url, job, scope, deps, config, use_cookies, true)
+}
+
+/// Builds the complete `yt-dlp` argument vector with explicit control over subtitle embedding.
+pub fn build_ytdlp_args_with_options(
+    url: &str,
+    job: &DownloadJob,
+    scope: DownloadScope<'_>,
+    deps: &Dependencies,
+    config: &Config,
+    use_cookies: bool,
+    embed_subs: bool,
+) -> Vec<String> {
     let mut args = deps.client_args();
 
     if use_cookies {
@@ -766,9 +780,11 @@ pub fn build_ytdlp_args(
         args.push("mkv".to_string());
         args.push("--remux-video".to_string());
         args.push("mkv".to_string());
-        args.push("--embed-subs".to_string());
-        args.push("--sub-langs".to_string());
-        args.push("en.*,en".to_string());
+        if embed_subs {
+            args.push("--embed-subs".to_string());
+            args.push("--sub-langs".to_string());
+            args.push("en.*,en".to_string());
+        }
     }
 
     args.push("-f".to_string());
@@ -865,7 +881,8 @@ pub fn fetch_playlist_metadata(
 }
 
 /// Runs a single or multi-version series of downloads sequentially through a `CommandRunner`.
-/// Continues on per-version failures and aborts immediately on `RunOutcome::Interrupted` (`Ctrl+C`).
+/// Continues on per-version failures, automatically retries without subtitles if `yt-dlp` fails on
+/// subtitle download (e.g. YouTube HTTP 429), and aborts immediately on `RunOutcome::Interrupted` (`Ctrl+C`).
 pub fn execute_download_series_with_runner<R, F>(
     url: &str,
     jobs: &[DownloadJob],
@@ -884,21 +901,47 @@ where
     let mut failed = Vec::new();
     let mut interrupted = false;
     let mut output_files = Vec::new();
+    let mut disable_subs = false;
 
     for (idx, job) in jobs.iter().enumerate() {
         let step = idx + 1;
         on_job_start(step, total, job);
 
-        let args = build_ytdlp_args(
+        let args = build_ytdlp_args_with_options(
             url,
             job,
             DownloadScope::SingleVideo,
             deps,
             config,
             use_cookies,
+            !disable_subs,
         );
+        let mut result = runner.run_capture(&args);
 
-        match runner.run_capture(&args) {
+        if let Ok(ref res) = result {
+            if matches!(res.outcome, RunOutcome::Failed(_))
+                && res.subtitle_error
+                && !job.is_audio
+                && !disable_subs
+            {
+                disable_subs = true;
+                println!(
+                    "\n\x1b[33;1m>> Warning: Subtitle download failed (rate-limited or unavailable). Retrying video without subtitles...\x1b[0m\n"
+                );
+                let retry_args = build_ytdlp_args_with_options(
+                    url,
+                    job,
+                    DownloadScope::SingleVideo,
+                    deps,
+                    config,
+                    use_cookies,
+                    false,
+                );
+                result = runner.run_capture(&retry_args);
+            }
+        }
+
+        match result {
             Ok(res) => match res.outcome {
                 RunOutcome::Completed => {
                     succeeded += 1;
@@ -1140,12 +1183,28 @@ mod tests {
     use super::*;
 
     struct FakeRunner {
-        outcomes: Vec<Result<RunOutcome>>,
+        outcomes: Vec<Result<RunResult>>,
         calls: Vec<Vec<String>>,
     }
 
     impl FakeRunner {
         fn new(outcomes: Vec<Result<RunOutcome>>) -> Self {
+            Self {
+                outcomes: outcomes
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|outcome| RunResult {
+                            outcome,
+                            output_path: None,
+                            subtitle_error: false,
+                        })
+                    })
+                    .collect(),
+                calls: Vec::new(),
+            }
+        }
+
+        fn with_results(outcomes: Vec<Result<RunResult>>) -> Self {
             Self {
                 outcomes,
                 calls: Vec::new(),
@@ -1155,9 +1214,17 @@ mod tests {
 
     impl CommandRunner for FakeRunner {
         fn run(&mut self, args: &[String]) -> Result<RunOutcome> {
+            Ok(self.run_capture(args)?.outcome)
+        }
+
+        fn run_capture(&mut self, args: &[String]) -> Result<RunResult> {
             self.calls.push(args.to_vec());
             if self.outcomes.is_empty() {
-                Ok(RunOutcome::Completed)
+                Ok(RunResult {
+                    outcome: RunOutcome::Completed,
+                    output_path: None,
+                    subtitle_error: false,
+                })
             } else {
                 self.outcomes.remove(0)
             }
@@ -1544,6 +1611,89 @@ mod tests {
         assert!(!a_args.contains(&"--embed-subs".to_string()));
         assert!(a_args.contains(&cfg.audio_template));
         assert!(a_args.contains(&"251".to_string()));
+
+        // embed_subs=false omits subtitle flags while keeping mkv mux/remux & thumbnail embedding
+        let no_sub_args = build_ytdlp_args_with_options(
+            "https://www.youtube.com/watch?v=abc",
+            &video_job,
+            DownloadScope::SingleVideo,
+            &deps,
+            &cfg,
+            true,
+            false,
+        );
+        assert!(no_sub_args.contains(&"--remux-video".to_string()));
+        assert!(no_sub_args.contains(&"--embed-thumbnail".to_string()));
+        assert!(!no_sub_args.contains(&"--embed-subs".to_string()));
+        assert!(!no_sub_args.contains(&"--sub-langs".to_string()));
+    }
+
+    #[test]
+    fn test_series_runner_retries_without_subs_on_subtitle_error() {
+        let deps = test_deps();
+        let cfg = test_config();
+        let jobs = vec![
+            DownloadJob::new("401+251", false, "4K AV1"),
+            DownloadJob::new("313+251", false, "4K VP9"),
+        ];
+
+        // Job 1 fails with subtitle_error=true -> retries without subs and succeeds;
+        // Job 2 inherits disable_subs=true and skips subs immediately.
+        let mut runner = FakeRunner::with_results(vec![
+            Ok(RunResult {
+                outcome: RunOutcome::Failed(Some(1)),
+                output_path: None,
+                subtitle_error: true,
+            }),
+            Ok(RunResult {
+                outcome: RunOutcome::Completed,
+                output_path: Some(PathBuf::from("/tmp/VampYTD/v1.mkv")),
+                subtitle_error: false,
+            }),
+            Ok(RunResult {
+                outcome: RunOutcome::Completed,
+                output_path: Some(PathBuf::from("/tmp/VampYTD/v2.mkv")),
+                subtitle_error: false,
+            }),
+        ]);
+
+        let report = execute_download_series_with_runner(
+            "https://www.youtube.com/watch?v=abc",
+            &jobs,
+            &deps,
+            &cfg,
+            false,
+            &mut runner,
+            |_, _, _| {},
+        );
+
+        assert_eq!(runner.calls.len(), 3);
+        assert!(runner.calls[0].contains(&"--embed-subs".to_string()));
+        assert!(!runner.calls[1].contains(&"--embed-subs".to_string()));
+        assert!(!runner.calls[2].contains(&"--embed-subs".to_string()));
+        assert_eq!(report.succeeded, 2);
+        assert!(report.failed.is_empty());
+        assert!(!report.interrupted);
+        assert_eq!(report.output_files.len(), 2);
+
+        // Non-subtitle failures must NOT trigger a retry
+        let mut runner_non_sub = FakeRunner::with_results(vec![Ok(RunResult {
+            outcome: RunOutcome::Failed(Some(1)),
+            output_path: None,
+            subtitle_error: false,
+        })]);
+        let report_non_sub = execute_download_series_with_runner(
+            "https://www.youtube.com/watch?v=abc",
+            &jobs[..1],
+            &deps,
+            &cfg,
+            false,
+            &mut runner_non_sub,
+            |_, _, _| {},
+        );
+        assert_eq!(runner_non_sub.calls.len(), 1);
+        assert_eq!(report_non_sub.succeeded, 0);
+        assert_eq!(report_non_sub.failed.len(), 1);
     }
 
     #[test]

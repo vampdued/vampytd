@@ -3,6 +3,7 @@ use regex::Regex;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Typed exit classification for a subprocess run so callers can distinguish
@@ -69,11 +70,22 @@ pub fn classify_exit_status(status: ExitStatus) -> RunOutcome {
     classify_exit_code(status.code(), signal)
 }
 
-/// Result of running a colorized `yt-dlp` subprocess, including the last detected output file path.
+/// Result of running a colorized `yt-dlp` subprocess, including the last detected output file path
+/// and whether `yt-dlp` reported a fatal subtitle download error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
     pub outcome: RunOutcome,
     pub output_path: Option<PathBuf>,
+    pub subtitle_error: bool,
+}
+
+/// Returns `true` if a `yt-dlp` output line reports a fatal subtitle download error.
+pub fn is_subtitle_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        && (lower.contains("unable to download video subtitles")
+            || lower.contains("unable to download subtitle"))
 }
 
 pub fn execute_with_colorizer_capture(mut cmd: Command) -> Result<RunResult> {
@@ -89,17 +101,20 @@ pub fn execute_with_colorizer_capture(mut cmd: Command) -> Result<RunResult> {
 
     let last_osc = Arc::new(Mutex::new(None::<Osc94State>));
     let captured_path = Arc::new(Mutex::new(None::<PathBuf>));
+    let has_subtitle_error = Arc::new(AtomicBool::new(false));
 
     let out_osc = Arc::clone(&last_osc);
     let out_path = Arc::clone(&captured_path);
+    let out_sub_err = Arc::clone(&has_subtitle_error);
     let out_thread = std::thread::spawn(move || {
-        process_stream(stdout, out_osc, out_path);
+        process_stream(stdout, out_osc, out_path, out_sub_err);
     });
 
     let err_osc = Arc::clone(&last_osc);
     let err_path = Arc::clone(&captured_path);
+    let err_sub_err = Arc::clone(&has_subtitle_error);
     let err_thread = std::thread::spawn(move || {
-        process_stream(stderr, err_osc, err_path);
+        process_stream(stderr, err_osc, err_path, err_sub_err);
     });
 
     let _ = out_thread.join();
@@ -123,9 +138,11 @@ pub fn execute_with_colorizer_capture(mut cmd: Command) -> Result<RunResult> {
     }
 
     let output_path = captured_path.lock().ok().and_then(|g| g.clone());
+    let subtitle_error = has_subtitle_error.load(Ordering::Relaxed);
     Ok(RunResult {
         outcome,
         output_path,
+        subtitle_error,
     })
 }
 
@@ -238,6 +255,7 @@ fn process_stream<R: Read>(
     mut reader: R,
     last_osc: Arc<Mutex<Option<Osc94State>>>,
     captured_path: Arc<Mutex<Option<PathBuf>>>,
+    has_subtitle_error: Arc<AtomicBool>,
 ) {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
@@ -247,7 +265,7 @@ fn process_stream<R: Read>(
             Ok(0) => {
                 if !buf.is_empty() {
                     let line = String::from_utf8_lossy(&buf);
-                    handle_line(&line, b'\n', &last_osc, &captured_path);
+                    handle_line(&line, b'\n', &last_osc, &captured_path, &has_subtitle_error);
                 }
                 break;
             }
@@ -255,7 +273,7 @@ fn process_stream<R: Read>(
                 let b = byte[0];
                 if b == b'\r' || b == b'\n' {
                     let line = String::from_utf8_lossy(&buf);
-                    handle_line(&line, b, &last_osc, &captured_path);
+                    handle_line(&line, b, &last_osc, &captured_path, &has_subtitle_error);
                     buf.clear();
                 } else {
                     buf.push(b);
@@ -271,7 +289,12 @@ fn handle_line(
     delimiter: u8,
     last_osc: &Arc<Mutex<Option<Osc94State>>>,
     captured_path: &Arc<Mutex<Option<PathBuf>>>,
+    has_subtitle_error: &Arc<AtomicBool>,
 ) {
+    if is_subtitle_error_line(line) {
+        has_subtitle_error.store(true, Ordering::Relaxed);
+    }
+
     if let Some(path) = extract_output_path(line) {
         if let Ok(mut guard) = captured_path.lock() {
             *guard = Some(path);
@@ -485,5 +508,24 @@ mod tests {
             format_colorized_line("[download] Destination: video.mkv").unwrap();
         assert!(!is_prog2);
         assert!(dest.contains("Destination: \x1b[34;1mvideo.mkv\x1b[0m"));
+    }
+
+    #[test]
+    fn test_is_subtitle_error_line() {
+        assert!(is_subtitle_error_line(
+            "ERROR: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests"
+        ));
+        assert!(is_subtitle_error_line(
+            "  ERROR: Unable to download subtitle for 'en-US': HTTP Error 403: Forbidden  "
+        ));
+        assert!(!is_subtitle_error_line(
+            "WARNING: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests"
+        ));
+        assert!(!is_subtitle_error_line(
+            "ERROR: [youtube] enjkcCdAlXc: This video is unavailable"
+        ));
+        assert!(!is_subtitle_error_line(
+            "ERROR: Postprocessing: ffmpeg exited with code 1"
+        ));
     }
 }
